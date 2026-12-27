@@ -1,0 +1,16 @@
+# Build artifacts
+build/
+*.o
+*.out
+
+# Python cache & temporary evaluation logs
+__pycache__/
+*.pyc
+tests/eval_round1*.json
+tests/eval_round2*.json
+benchmarks_latest.json
+
+# Editor / OS junk
+.DS_Store
+*.swp
+*~

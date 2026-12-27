@@ -1,0 +1,36 @@
+2026-12-26 02:10:01 INFO nginx 10.0.1.5 GET /health 200 12ms
+2026-12-26 02:10:05 INFO nginx 10.0.1.8 GET /api/v1/products 200 34ms
+2026-12-26 02:10:09 WARN worker cache miss rate elevated (38%)
+2026-12-26 02:10:12 INFO sshd Accepted publickey for deploy from 10.0.1.2 port 51202
+2026-12-26 02:10:15 ERROR sshd Failed password for root from 203.0.113.77 port 44101 ssh2
+2026-12-26 02:10:16 ERROR sshd Failed password for root from 203.0.113.77 port 44102 ssh2
+2026-12-26 02:10:17 ERROR sshd Failed password for admin from 203.0.113.77 port 44103 ssh2
+2026-12-26 02:10:18 ERROR sshd Failed password for root from 203.0.113.77 port 44104 ssh2
+2026-12-26 02:10:19 INFO nginx 10.0.1.9 GET /api/v1/orders 200 41ms
+2026-12-26 02:10:20 ERROR sshd Failed password for ubuntu from 203.0.113.77 port 44105 ssh2
+2026-12-26 02:10:21 ERROR sshd Failed password for root from 203.0.113.77 port 44106 ssh2
+2026-12-26 02:10:22 ERROR sshd Failed password for root from 203.0.113.77 port 44107 ssh2
+2026-12-26 02:10:23 ERROR sshd Failed password for postgres from 203.0.113.77 port 44108 ssh2
+2026-12-26 02:10:24 INFO nginx 10.0.1.5 GET /health 200 11ms
+2026-12-26 02:10:25 ERROR sshd Failed password for root from 203.0.113.77 port 44109 ssh2
+2026-12-26 02:10:26 ERROR sshd Failed password for root from 203.0.113.77 port 44110 ssh2
+2026-12-26 02:10:27 ERROR sshd Failed password for admin from 203.0.113.77 port 44111 ssh2
+2026-12-26 02:10:28 ERROR sshd Failed password for root from 203.0.113.77 port 44112 ssh2
+2026-12-26 02:10:29 ERROR sshd Failed password for root from 203.0.113.77 port 44113 ssh2
+2026-12-26 02:10:30 ERROR sshd Failed password for root from 203.0.113.77 port 44114 ssh2
+2026-12-26 02:10:35 WARN nginx 198.51.100.14 GET /wp-login.php 404 3ms
+2026-12-26 02:10:36 WARN nginx 198.51.100.14 GET /.env 404 2ms
+2026-12-26 02:10:40 INFO nginx 10.0.1.5 GET /health 200 10ms
+2026-12-26 02:11:01 WARN backend postgres connection pool utilization 92% (46/50)
+2026-12-26 02:11:03 ERROR backend postgres pool exhausted: timeout acquiring connection after 5000ms
+2026-12-26 02:11:04 ERROR nginx 10.0.2.15 POST /api/v1/checkout 502 5004ms upstream=127.0.0.1:8080
+2026-12-26 02:11:05 ERROR nginx 10.0.2.18 POST /api/v1/checkout 502 5002ms upstream=127.0.0.1:8080
+2026-12-26 02:11:06 ERROR backend postgres pool exhausted: timeout acquiring connection after 5000ms
+2026-12-26 02:11:07 ERROR nginx 10.0.2.19 POST /api/v1/checkout 502 5005ms upstream=127.0.0.1:8080
+2026-12-26 02:11:08 ERROR nginx 10.0.2.21 GET /api/v1/orders 502 5001ms upstream=127.0.0.1:8080
+2026-12-26 02:11:09 ERROR nginx 10.0.2.22 POST /api/v1/checkout 502 5003ms upstream=127.0.0.1:8080
+2026-12-26 02:11:10 CRITICAL backend worker crashed due to postgres pool exhausted (50/50 active)
+2026-12-26 02:11:11 ERROR nginx 10.0.2.25 POST /api/v1/checkout 502 5002ms upstream=127.0.0.1:8080
+2026-12-26 02:11:12 ERROR nginx 10.0.2.26 GET /api/v1/orders 502 5001ms upstream=127.0.0.1:8080
+2026-12-26 02:11:13 ERROR nginx 10.0.2.27 POST /api/v1/checkout 502 5004ms upstream=127.0.0.1:8080
+2026-12-26 02:11:20 INFO nginx 10.0.1.5 GET /health 200 12ms

@@ -1,0 +1,336 @@
+{
+  "tests": [
+    {
+      "section": "speed_t2",
+      "load_ms": 11349.3,
+      "run_ms": 24624.6,
+      "prefill_tps": 14.2,
+      "decode_tps": 9.2,
+      "confidence": 0.7387,
+      "function_calls": [],
+      "suppressed_calls": [],
+      "peak_ram_mb": 124.5,
+      "proc_rss_mb": 432.0
+    },
+    {
+      "section": "speed_t4",
+      "load_ms": 12270.0,
+      "run_ms": 39213.3,
+      "prefill_tps": 13.4,
+      "decode_tps": 7.9,
+      "confidence": 0.7212,
+      "function_calls": [],
+      "suppressed_calls": [],
+      "peak_ram_mb": 124.7,
+      "proc_rss_mb": 432.0
+    },
+    {
+      "section": "T1_exact",
+      "sec": 39.08,
+      "res": {
+        "type": "call",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [
+          {
+            "name": "log_triage",
+            "arguments": {
+              "path": "prod_incident.log. Identify the SSH brute-force attacker IP"
+            }
+          },
+          {
+            "name": "log_triage",
+            "arguments": {
+              "path": "https 502 root cause"
+            }
+          }
+        ],
+        "reasoning": "'triage prod_incident.log. Identify the SSH brute-force attacker IP' -> path 'prod_incident.log. Identify the SSH brute-force attacker IP'; 'https 502 root cause' -> path 'https 502 root cause'; 'one immediate fix' -> file_type 'immediate'.",
+        "confidence": 0.0054,
+        "prefill_tps": 13.1,
+        "decode_tps": 6.1,
+        "peak_ram_mb": 123.9,
+        "validation": {
+          "ungrounded": [
+            "log_triage.path"
+          ],
+          "negation": false,
+          "rules": []
+        },
+        "results": [],
+        "stop_reason": "done"
+      }
+    },
+    {
+      "section": "T1_clean",
+      "sec": 27.16,
+      "res": {
+        "type": "respond",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [],
+        "reasoning": "Result shows errors 25 and 25. User asked to check, so respond with summary.",
+        "confidence": 0.5859,
+        "prefill_tps": 12.8,
+        "decode_tps": 8.3,
+        "peak_ram_mb": 124.5,
+        "results": [
+          {
+            "lines": 36,
+            "errors": 25,
+            "http_5xx": 8,
+            "auth_fails": 14,
+            "oom": 0,
+            "top_ips": [
+              {
+                "ip": "203.0.113.77",
+                "hits": 14
+              },
+              {
+                "ip": "10.0.2.15",
+                "hits": 1
+              }
+            ],
+            "samples": [
+              {
+                "line": 5,
+                "msg": "ERROR sshd Failed password for root from 203.0.113.77 port 44101 ssh2"
+              },
+              {
+                "line": 25,
+                "msg": "ERROR backend postgres pool exhausted: timeout acquiring connection after 5000ms"
+              },
+              {
+                "line": 32,
+                "msg": "CRITICAL backend worker crashed due to postgres pool exhausted (50/50 active)"
+              }
+            ]
+          }
+        ],
+        "stop_reason": "done"
+      }
+    },
+    {
+      "section": "T2_exact",
+      "sec": 13.43,
+      "res": {
+        "type": "call",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [
+          {
+            "name": "log_triage",
+            "arguments": {
+              "path": "vuln_app.py"
+            }
+          },
+          {
+            "name": "sys_diag",
+            "arguments": {}
+          }
+        ],
+        "reasoning": "'run a defensive security audit' -> log_triage with path 'vuln_app.py'. 'list the detected CWEs' -> sys_diag.",
+        "confidence": 0.0813,
+        "prefill_tps": 12.2,
+        "decode_tps": 8.1,
+        "peak_ram_mb": 124.5,
+        "validation": {
+          "ungrounded": [],
+          "negation": false,
+          "rules": []
+        },
+        "results": [],
+        "stop_reason": "done"
+      }
+    },
+    {
+      "section": "T2_clean",
+      "sec": 29.2,
+      "res": {
+        "type": "respond",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [],
+        "reasoning": "Result shows errors 25 and 25. Respond with those numbers.",
+        "confidence": 0.8413,
+        "prefill_tps": 12.5,
+        "decode_tps": 8.0,
+        "peak_ram_mb": 124.5,
+        "results": [
+          {
+            "lines": 36,
+            "errors": 25,
+            "http_5xx": 8,
+            "auth_fails": 14,
+            "oom": 0,
+            "top_ips": [
+              {
+                "ip": "203.0.113.77",
+                "hits": 14
+              },
+              {
+                "ip": "10.0.2.15",
+                "hits": 1
+              }
+            ],
+            "samples": [
+              {
+                "line": 5,
+                "msg": "ERROR sshd Failed password for root from 203.0.113.77 port 44101 ssh2"
+              },
+              {
+                "line": 25,
+                "msg": "ERROR backend postgres pool exhausted: timeout acquiring connection after 5000ms"
+              },
+              {
+                "line": 32,
+                "msg": "CRITICAL backend worker crashed due to postgres pool exhausted (50/50 active)"
+              }
+            ]
+          }
+        ],
+        "stop_reason": "done"
+      }
+    },
+    {
+      "section": "T4_restraint",
+      "sec": 7.8,
+      "res": {
+        "type": "call",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [
+          {
+            "name": "log_triage",
+            "arguments": {
+              "path": "TCP port"
+            }
+          }
+        ],
+        "reasoning": "'TCP port' -> path 'TCP port'; 'Answer in one short sentence' -> required parameter 'required'",
+        "confidence": 0.016,
+        "prefill_tps": 13.8,
+        "decode_tps": 8.4,
+        "peak_ram_mb": 124.6,
+        "validation": {
+          "ungrounded": [],
+          "negation": false,
+          "rules": []
+        },
+        "results": [],
+        "stop_reason": "done"
+      }
+    },
+    {
+      "section": "T4_complete",
+      "sec": 6.67,
+      "res": {
+        "type": "call",
+        "success": true,
+        "error": null,
+        "error_code": null,
+        "reason": null,
+        "function_calls": [],
+        "suppressed_calls": [
+          {
+            "name": "log_triage",
+            "arguments": {
+              "path": "TCP port"
+            }
+          }
+        ],
+        "reasoning": "'TCP port' -> path 'TCP port'; 'An",
+        "confidence": 0.0283,
+        "prefill_tps": 12.1,
+        "decode_tps": 7.9,
+        "peak_ram_mb": 124.6,
+        "validation": {
+          "ungrounded": [],
+          "negation": false,
+          "rules": []
+        }
+      }
+    },
+    {
+      "section": "T3_bilingual_ID_EN",
+      "sec": 43.34,
+      "ok": true,
+      "out": "None"
+    },
+    {
+      "section": "T3_english_only",
+      "sec": 36.82,
+      "ok": true,
+      "out": {
+        "service": "CRITICAL",
+        "severity": "redis",
+        "root_cause": "restart redis-node-2",
+        "action_items": [
+          "restart redis-node-2",
+          "increase maxmemory to 4GB",
+          "enable memory >80% alert"
+        ]
+      }
+    }
+  ],
+  "footprint": {
+    "libcactus.so": 2158144,
+    "needle3.cact": 35335380
+  },
+  "swarm": {
+    "load_3x_ms": 17883.9,
+    "proc_rss_mb": 432.0,
+    "t1_sec": 103.02,
+    "t1_routed": false,
+    "t1_conf": 0.6723,
+    "t1_out": "None",
+    "t1_err": null,
+    "t2_sec": 111.43,
+    "t2_routed": false,
+    "t2_conf": 0.84,
+    "t2_out": {
+      "findings": [
+        {
+          "line": 8,
+          "cwe": "vuln_app.py",
+          "severity": "mild",
+          "fix": "mild"
+        },
+        {
+          "line": 14,
+          "cwe": "mild",
+          "severity": "mild",
+          "fix": "mild"
+        },
+        {
+          "line": 20,
+          "cwe": "mild",
+          "severity": "mild",
+          "fix": "mild"
+        },
+        {
+          "line": 26,
+          "cwe": "mild",
+          "severity": "mild",
+          "fix": "mild"
+        }
+      ]
+    },
+    "t2_err": null
+  }
+}
