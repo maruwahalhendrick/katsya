@@ -1,5 +1,7 @@
 {
   "protocol": "maruwahal-atelier/v1",
+  "portal": "maruwahal-open-rd",
+  "publish": true,
   "slug": "katsya",
   "kind": "project",
   "shelfTier": 1,
@@ -482,5 +484,56 @@
       "stat": "14.5ms LOAD | 12/12 PASS",
       "shape": "square"
     }
-  }
+  },
+  "futureWork": [
+    {
+      "id": "katsya-fw-simd-isa",
+      "title": {
+        "en": "AVX2+FMA3, ARMv8.2 NEON dotprod, and RISC-V RVV 1.0 SIMD Backends",
+        "id": "Backend SIMD AVX2+FMA3, ARMv8.2 NEON dotprod, dan RISC-V RVV 1.0"
+      },
+      "detail": {
+        "en": "Extend src/lfm3_quant.c with AVX2+FMA3+F16C kernels (~1.8-2.2x prefill speedup via _mm256_maddubs_epi16), ARMv8.2 NEON vdotq_s32 for Raspberry Pi 5 and Android Termux, and RISC-V RVV 1.0 without modifying src/lfm3_model.c.",
+        "id": "Memperluas src/lfm3_quant.c dengan kernel AVX2+FMA3+F16C (percepatan prefill ~1,8-2,2x lewat _mm256_maddubs_epi16), ARMv8.2 NEON vdotq_s32 untuk Raspberry Pi 5 dan Android Termux, serta RISC-V RVV 1.0 tanpa mengubah src/lfm3_model.c."
+      },
+      "scope": "optimization",
+      "openForContributors": true
+    },
+    {
+      "id": "katsya-fw-gemma-quants",
+      "title": {
+        "en": "Gemma-3 <=2B Support and Sub-4-Bit GGUF Quants Under a 250 KB Binary Budget",
+        "id": "Dukungan Gemma-3 <=2B dan Kuantisasi GGUF Sub-4-Bit di Bawah Batas Binary 250 KB"
+      },
+      "detail": {
+        "en": "Add gemma3 architecture (~90 LOC for GeGLU, logit softcapping, and sqrt(d) embedding scale) alongside IQ4_XS and Q3_K_M quantization while keeping the zero-dependency static musl binary under 250 KB.",
+        "id": "Menambahkan arsitektur gemma3 (~90 baris kode untuk GeGLU, logit softcapping, dan skala embedding sqrt(d)) beserta kuantisasi IQ4_XS dan Q3_K_M sambil menjaga binary musl statis tanpa dependensi tetap di bawah 250 KB."
+      },
+      "scope": "exploratory",
+      "openForContributors": true
+    },
+    {
+      "id": "katsya-fw-edge-ops-packs",
+      "title": {
+        "en": "Modular Pre-Digest Rule Packs and Domain LoRA/GGUF Profiles for <=2B Agents",
+        "id": "Paket Aturan Pre-Digest Modular dan Profil LoRA/GGUF Domain untuk Agen <=2B"
+      },
+      "detail": {
+        "en": "Investigate bounded micro-agent reliability under 25-80s DDR3 turn latency by decoupling deterministic C/CLI pre-digest rule packs (OWASP, CIS, Indonesian PDP PII audit) from specialized 1.7B domain fine-tuned profiles.",
+        "id": "Meneliti reliabilitas mikro-agen terikat pada latensi giliran DDR3 25-80 detik dengan memisahkan paket aturan pre-digest C/CLI deterministik (OWASP, CIS, audit PII PDP Indonesia) dari profil fine-tuning domain 1,7B khusus."
+      },
+      "scope": "open-problem",
+      "openForContributors": true
+    }
+  ],
+  "contributors": [
+    {
+      "name": "Maruwahal Hendrick",
+      "github": "maruwahalhendrick",
+      "role": {
+        "en": "Lead Researcher",
+        "id": "Peneliti Utama"
+      }
+    }
+  ]
 }
