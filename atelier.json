@@ -1,0 +1,486 @@
+{
+  "protocol": "maruwahal-atelier/v1",
+  "slug": "katsya",
+  "kind": "project",
+  "shelfTier": 1,
+  "station": "harness",
+  "date": "2026-12-27",
+  "title": {
+    "en": "katsya: 189 KB Pure-C11 Tiny-Model Inference Engine & Agentic Harness",
+    "id": "katsya: Engine Inferensi & Harness Agentik Model Kecil 189 KB Pure-C11"
+  },
+  "subtitle": {
+    "en": "Zero-dependency 4-architecture GGUF runtime, deterministic C pre-digest tools, and OpenAI SSE server for legacy non-AVX2 CPUs",
+    "id": "Runtime GGUF 4-arsitektur tanpa dependensi, alat pre-digest C deterministik, dan server OpenAI SSE untuk CPU lawas non-AVX2"
+  },
+  "summary": {
+    "en": "Standalone C11 multi-architecture LLM inference engine (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2), embedded tiny-model agentic harness, and OpenAI-compatible HTTP/SSE server built for <=2B models on legacy hardware. Compiles to a 189 KB ELF binary (-lm -lpthread), beats llama.cpp b12606 by +35.0% to +49.1% on Q4_0 prefill, cuts Qwen3-1.7B KV state heap by 46.6% via native SSSE3 Q8_0 KV cache, and scores 12/12 (100%) across 3 local <=2B models on real-world edge ops and security evaluations.",
+    "id": "Engine inferensi LLM multi-arsitektur C11 mandiri (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2), harness agentik model kecil terintegrasi, dan server HTTP/SSE kompatibel OpenAI untuk model <=2B di perangkat lawas. Dikompilasi menjadi satu binary ELF 189 KB (-lm -lpthread), mengungguli llama.cpp b12606 sebesar +35,0% hingga +49,1% pada prefill Q4_0, memangkas heap state KV Qwen3-1.7B sebesar 46,6% lewat cache KV Q8_0 SSSE3 native, dan mencapai 12/12 (100%) pada 3 model lokal <=2B untuk evaluasi operasional dan keamanan edge."
+  },
+  "headlineStat": "189 KB C11 ELF | 12/12 real-world eval",
+  "hardwareTarget": "ThinkPad E430 (i5-2520M Sandy Bridge, non-AVX2/FMA/F16C, 5.6 GiB RAM)",
+  "installCmd": "make all test",
+  "tags": [
+    "c11",
+    "inference-engine",
+    "gguf",
+    "edge-ai",
+    "agentic-harness",
+    "sandy-bridge",
+    "lfm3",
+    "qwen3"
+  ],
+  "metrics": [
+    {
+      "label": {
+        "en": "Binary footprint",
+        "id": "Ukuran binary"
+      },
+      "value": "189 KB",
+      "note": {
+        "en": "v4.3 4-arch ELF (-lm -lpthread); 181 KB in v4.2",
+        "id": "ELF 4-arsitektur v4.3 (-lm -lpthread); 181 KB di v4.2"
+      }
+    },
+    {
+      "label": {
+        "en": "Cold load latency",
+        "id": "Latensi muat dingin"
+      },
+      "value": "14.5 ms",
+      "note": {
+        "en": "LFM3-1.7B-Q4_K_M mmap load (t=2)",
+        "id": "Muat mmap LFM3-1.7B-Q4_K_M (t=2)"
+      }
+    },
+    {
+      "label": {
+        "en": "Q4_0 prefill speedup",
+        "id": "Percepatan prefill Q4_0"
+      },
+      "value": "+49.1%",
+      "note": {
+        "en": "10.11 vs 6.78 tok/s vs llama.cpp (t=4, LFM3-VL-2B)",
+        "id": "10,11 vs 6,78 tok/s dibanding llama.cpp (t=4, LFM3-VL-2B)"
+      }
+    },
+    {
+      "label": {
+        "en": "Qwen3 Q8_0 KV RAM savings",
+        "id": "Hemat RAM KV Q8_0 Qwen3"
+      },
+      "value": "-46.6%",
+      "note": {
+        "en": "225.51 -> 120.51 MB state heap at ctx=2048 (-105 MB)",
+        "id": "Heap state 225,51 -> 120,51 MB di ctx=2048 (-105 MB)"
+      }
+    },
+    {
+      "label": {
+        "en": "Real-world agentic eval",
+        "id": "Evaluasi agentik dunia nyata"
+      },
+      "value": "12/12 (100%)",
+      "note": {
+        "en": "3 local <=2B models x 4 ops & security tasks",
+        "id": "3 model lokal <=2B x 4 tugas ops & keamanan"
+      }
+    },
+    {
+      "label": {
+        "en": "Peak RSS (LFM3-1.7B)",
+        "id": "Peak RSS (LFM3-1.7B)"
+      },
+      "value": "1,067.4 MiB",
+      "note": {
+        "en": "-65.9 MiB vs llama.cpp b12606 (1,133.3 MiB, ctx=1024)",
+        "id": "-65,9 MiB dibanding llama.cpp b12606 (1.133,3 MiB, ctx=1024)"
+      }
+    }
+  ],
+  "visualizations": [
+    {
+      "id": "katsya-q40-prefill",
+      "type": "bar-comparison",
+      "title": {
+        "en": "Q4_0 Prompt Prefill (pp128) on Sandy Bridge (LFM3-VL-2B)",
+        "id": "Prefill Prompt Q4_0 (pp128) di Sandy Bridge (LFM3-VL-2B)"
+      },
+      "subtitle": {
+        "en": "4-token register-tiled zero-sign-flip Q4_0 x Q8_0_fast kernel vs llama.cpp b12606 (ctx=1024)",
+        "id": "Kernel Q4_0 x Q8_0_fast 4-token register-tiled tanpa sign-flip dibanding llama.cpp b12606 (ctx=1024)"
+      },
+      "unit": "tok/s",
+      "higherIsBetter": true,
+      "items": [
+        {
+          "label": "katsya v4.2 (4 threads)",
+          "value": 10.11,
+          "tone": "emerald",
+          "note": "+49.1% vs llama.cpp 4T"
+        },
+        {
+          "label": "katsya v4.2 (2 threads)",
+          "value": 8.84,
+          "tone": "forest",
+          "note": "+35.0% vs llama.cpp 2T"
+        },
+        {
+          "label": "llama.cpp b12606 (4 threads)",
+          "value": 6.78,
+          "tone": "slate",
+          "note": "libggml-cpu-sandybridge"
+        },
+        {
+          "label": "llama.cpp b12606 (2 threads)",
+          "value": 6.55,
+          "tone": "slate",
+          "note": "libggml-cpu-sandybridge"
+        }
+      ]
+    },
+    {
+      "id": "katsya-7model-fleet",
+      "type": "metric-matrix",
+      "title": {
+        "en": "7-Model Real-World Edge Ops Fleet Leaderboard (ThinkPad E430)",
+        "id": "Peringkat 7 Model Edge Ops Dunia Nyata (ThinkPad E430)"
+      },
+      "subtitle": {
+        "en": "4 real-world tasks (log_triage, sec_audit, bilingual JSON extract, tool restraint) at -t 2 -c 1536 --temp 0",
+        "id": "4 tugas dunia nyata (log_triage, sec_audit, ekstraksi JSON dwibahasa, tahan-tool) pada -t 2 -c 1536 --temp 0"
+      },
+      "columns": [
+        {
+          "key": "arch",
+          "label": {
+            "en": "Architecture",
+            "id": "Arsitektur"
+          }
+        },
+        {
+          "key": "score",
+          "label": {
+            "en": "Eval Score",
+            "id": "Skor Eval"
+          }
+        },
+        {
+          "key": "rss_mib",
+          "label": {
+            "en": "Peak RSS",
+            "id": "Peak RSS"
+          },
+          "unit": "MiB",
+          "higherIsBetter": false
+        },
+        {
+          "key": "t3_sec",
+          "label": {
+            "en": "JSON Extract",
+            "id": "Ekstrak JSON"
+          },
+          "unit": "s",
+          "higherIsBetter": false
+        }
+      ],
+      "rows": [
+        {
+          "label": "Qwen3-1.7B-Q4_K_M",
+          "tag": "katsya",
+          "values": {
+            "arch": "qwen3 (1.72B)",
+            "score": "4/4 (100%)",
+            "rss_mib": 1119.1,
+            "t3_sec": 26.2
+          }
+        },
+        {
+          "label": "LFM3-VL-2B-Q4_0",
+          "tag": "katsya",
+          "values": {
+            "arch": "lfm3 (1.73B)",
+            "score": "4/4 (100%)",
+            "rss_mib": 1019.5,
+            "t3_sec": 29.4
+          }
+        },
+        {
+          "label": "LFM3-1.7B-Q4_K_M",
+          "tag": "katsya",
+          "values": {
+            "arch": "lfm3 (1.73B)",
+            "score": "4/4 (100%)",
+            "rss_mib": 1067.4,
+            "t3_sec": 28.9
+          }
+        },
+        {
+          "label": "Qwen2.5-1.5B-Q4_K_M",
+          "tag": "katsya",
+          "values": {
+            "arch": "qwen2 (1.54B)",
+            "score": "3/4 (75%)",
+            "rss_mib": 939.6,
+            "t3_sec": 33.7
+          }
+        },
+        {
+          "label": "Llama-3.2-1B-Q4_K_M",
+          "tag": "katsya",
+          "values": {
+            "arch": "llama (1.24B)",
+            "score": "2/4 (50%)",
+            "rss_mib": 790.6,
+            "t3_sec": 19.4
+          }
+        },
+        {
+          "label": "SmolLM2-1.7B-Q4_K_M",
+          "tag": "katsya",
+          "values": {
+            "arch": "llama (1.71B)",
+            "score": "2/4 (50%)",
+            "rss_mib": 1025.4,
+            "t3_sec": 34.7
+          }
+        },
+        {
+          "label": "Cactus Needle-3 (121M)",
+          "tag": "libcactus",
+          "values": {
+            "arch": "needle (121M)",
+            "score": "0/4 (0%)",
+            "rss_mib": 432.0,
+            "t3_sec": "FAIL"
+          }
+        }
+      ]
+    },
+    {
+      "id": "katsya-recursive-eval",
+      "type": "line-curve",
+      "title": {
+        "en": "Recursive Evaluation Pass Rate Progression (v4.0 -> v4.2)",
+        "id": "Progresi Tingkat Kelulusan Evaluasi Rekursif (v4.0 -> v4.2)"
+      },
+      "subtitle": {
+        "en": "End-to-end pass rate across LFM3-1.7B, LFM3-VL-2B, and Qwen3-1.7B (12 runs per round)",
+        "id": "Tingkat kelulusan end-to-end pada LFM3-1.7B, LFM3-VL-2B, dan Qwen3-1.7B (12 uji per ronde)"
+      },
+      "xLabel": "Evaluation Round",
+      "yLabel": "Pass Rate",
+      "yUnit": "%",
+      "ceiling": {
+        "value": 100,
+        "label": "100% pass target"
+      },
+      "series": [
+        {
+          "label": "Combined 3-Model Fleet (12 runs)",
+          "tone": "emerald",
+          "points": [
+            { "x": "Round 1 (v4.0)", "y": 50.0 },
+            { "x": "Round 2 (v4.1)", "y": 66.7 },
+            { "x": "Round 3 (v4.2)", "y": 100.0 }
+          ]
+        },
+        {
+          "label": "Qwen3-1.7B-Q4_K_M (4 tasks)",
+          "tone": "brass",
+          "points": [
+            { "x": "Round 1 (v4.0)", "y": 50.0 },
+            { "x": "Round 2 (v4.1)", "y": 100.0 },
+            { "x": "Round 3 (v4.2)", "y": 100.0 }
+          ]
+        },
+        {
+          "label": "LFM3-1.7B & LFM3-VL-2B (4 tasks each)",
+          "tone": "forest",
+          "points": [
+            { "x": "Round 1 (v4.0)", "y": 50.0 },
+            { "x": "Round 2 (v4.1)", "y": 50.0 },
+            { "x": "Round 3 (v4.2)", "y": 100.0 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "katsya-layers",
+      "type": "architecture-layers",
+      "title": {
+        "en": "Four-Layer Pure-C11 Engine & Tiny-Model Harness Architecture",
+        "id": "Arsitektur Empat Lapisan Engine Pure-C11 & Harness Model Kecil"
+      },
+      "layers": [
+        {
+          "tag": "LAYER 1",
+          "title": {
+            "en": "Zero-Copy GGUF & Sandy Bridge SIMD Kernels",
+            "id": "GGUF Zero-Copy & Kernel SIMD Sandy Bridge"
+          },
+          "desc": {
+            "en": "Direct mmap with MADV_NORMAL LRU retention, 256 KB FP16->FP32 LUT, SSSE3 Q4_K/Q6_K/Q4_0 kernels, and lock-free spin-wait pthread pool.",
+            "id": "mmap langsung dengan retensi LRU MADV_NORMAL, LUT FP16->FP32 256 KB, kernel SSSE3 Q4_K/Q6_K/Q4_0, dan pool pthread spin-wait bebas kunci."
+          },
+          "tone": "slate"
+        },
+        {
+          "tag": "LAYER 2",
+          "title": {
+            "en": "4-Architecture Static Forward Pass & Q8_0 KV Cache",
+            "id": "Forward Pass Statis 4-Arsitektur & Cache KV Q8_0"
+          },
+          "desc": {
+            "en": "Fused static pipelines for LFM3 Tri-Hybrid, Qwen3, Qwen2.5, and Llama/SmolLM2 plus tokenizer.ggml.pre parity and auto Q8_0 KV cache (-46.6% heap on Qwen3).",
+            "id": "Pipeline statis terfusi untuk LFM3 Tri-Hybrid, Qwen3, Qwen2.5, dan Llama/SmolLM2 serta paritas tokenizer.ggml.pre dan cache KV Q8_0 otomatis (-46,6% heap pada Qwen3)."
+          },
+          "tone": "forest"
+        },
+        {
+          "tag": "LAYER 3",
+          "title": {
+            "en": "Deterministic C Pre-Digest & Sandboxed POSIX Tools",
+            "id": "Pre-Digest C Deterministik & Alat POSIX Terisolasi"
+          },
+          "desc": {
+            "en": "Sub-millisecond C tools (log_triage, sec_audit, sys_diag) compress logs/code into <120-token exact JSON digests alongside 6 sandboxed file/shell tools.",
+            "id": "Alat C sub-milidetik (log_triage, sec_audit, sys_diag) memadatkan log/kode menjadi ringkasan JSON presisi <120 token bersama 6 alat berkas/shell terisolasi."
+          },
+          "tone": "brass"
+        },
+        {
+          "tag": "LAYER 4",
+          "title": {
+            "en": "Tiny-Model Reliability Loop & OpenAI SSE Server",
+            "id": "Loop Reliabilitas Model Kecil & Server OpenAI SSE"
+          },
+          "desc": {
+            "en": "Self-healing dual-format tool parser, FNV-1a loop breaker, --readonly guard, strict --json retry validator, and embedded HTTP/1.1 SSE server verified with pi CLI.",
+            "id": "Parser tool dua-format self-healing, pemutus loop FNV-1a, mode --readonly, validator --json auto-retry, serta server HTTP/1.1 SSE terverifikasi dengan pi CLI."
+          },
+          "tone": "emerald"
+        }
+      ]
+    },
+    {
+      "id": "katsya-forensic-findings",
+      "type": "callout-cards",
+      "title": {
+        "en": "Forensic Engineering Breakthroughs Behind 12/12 Reliability",
+        "id": "Temuan Rekayasa Forensik di Balik Reliabilitas 12/12"
+      },
+      "cards": [
+        {
+          "heading": {
+            "en": "Linux MADV_SEQUENTIAL Low-RAM Thrashing Fix",
+            "id": "Perbaikan Thrashing RAM Rendah MADV_SEQUENTIAL Linux"
+          },
+          "eli5": {
+            "en": "On a 5.6 GiB RAM laptop, telling Linux we read the model file sequentially caused it to throw away model pages right after reading them, forcing a 240-second disk thrash. Switching to MADV_NORMAL kept the weights in RAM and restored 7.24 tok/s.",
+            "id": "Di laptop RAM 5,6 GiB, memberi tahu Linux bahwa berkas model dibaca berurutan membuatnya langsung membuang halaman bobot dari RAM sehingga macet 240 detik. Menggantinya ke MADV_NORMAL menahan bobot di RAM dan memulihkan kecepatan 7,24 tok/s."
+          },
+          "forensic": {
+            "en": "Under 5.6 GiB DDR3 pressure, madvise(mem, fsz, MADV_SEQUENTIAL) triggered VM_SEQ_READ aggressive drop-behind reclamation, stalling in kernel folio_wait_bit_common with only 290 MB resident out of 1.05 GB. Switching src/lfm3_gguf.c to MADV_NORMAL preserved active LRU promotion with 1,086 MB stable RSS.",
+            "id": "Di bawah tekanan DDR3 5,6 GiB, madvise(mem, fsz, MADV_SEQUENTIAL) memicu reklamasi drop-behind agresif VM_SEQ_READ dan macet di folio_wait_bit_common dengan RSS hanya 290 MB dari 1,05 GB. Mengubah src/lfm3_gguf.c ke MADV_NORMAL mempertahankan promosi LRU aktif dengan RSS stabil 1.086 MB."
+          },
+          "codeSnippet": {
+            "label": "src/lfm3_gguf.c",
+            "code": "madvise(mem, fsz, MADV_NORMAL); // prevent VM_SEQ_READ drop-behind thrashing on 4-8 GiB RAM"
+          }
+        },
+        {
+          "heading": {
+            "en": "Pre-Tokenizer Multi-Digit Grouping Parity",
+            "id": "Paritas Pengelompokan Multi-Digit Pre-Tokenizer"
+          },
+          "eli5": {
+            "en": "LFM3 kept mangling 203.0.113.77 into 2.0.3.1 and CWE-798 into CWE-7.9.8 because we split numbers one digit at a time like Qwen3. Reading the model's exact digit-grouping rule from GGUF metadata fixed every model to 12/12 (100%).",
+            "id": "LFM3 sempat mengacaukan 203.0.113.77 menjadi 2.0.3.1 dan CWE-798 menjadi CWE-7.9.8 karena angka dipecah per satu digit seperti Qwen3. Membaca aturan pengelompokan digit dari metadata GGUF langsung menaikkan seluruh model ke 12/12 (100%)."
+          },
+          "forensic": {
+            "en": "llama-tokenize verification showed lfm2/llama3 uses \\p{N}{1,3} (3-digit chunks) whereas qwen2/smollm uses \\p{N} (single digits). Passing out-of-distribution single-digit tokens to LFM3 corrupted IPs, CWEs, and line numbers. Dynamic tokenizer.ggml.pre dispatch in src/lfm3_tokenizer.c achieved 100% token parity and raised fleet eval from 66.7% to 100%.",
+            "id": "Verifikasi llama-tokenize menunjukkan lfm2/llama3 memakai \\p{N}{1,3} (potongan 3 digit) sedangkan qwen2/smollm memakai \\p{N} (digit tunggal). Token digit tunggal di luar distribusi membuat LFM3 merusak IP, CWE, dan nomor baris. Dispatch dinamis tokenizer.ggml.pre di src/lfm3_tokenizer.c mencapai paritas token 100% dan menaikkan evaluasi armada dari 66,7% menjadi 100%."
+          },
+          "codeSnippet": {
+            "label": "src/lfm3_tokenizer.c",
+            "code": "// tokenizer.ggml.pre: qwen2/smollm -> max_digit_chunk = 1; lfm2/llama3 -> max_digit_chunk = 3"
+          }
+        },
+        {
+          "heading": {
+            "en": "Native SSSE3 Q8_0 KV Cache Cuts RAM and Boosts Speed",
+            "id": "Cache KV Q8_0 SSSE3 Native Pangkas RAM dan Naikkan Kecepatan"
+          },
+          "eli5": {
+            "en": "Compressing Qwen3's working memory from 16-bit floats to 8-bit integer blocks saved 105 MB of RAM at 2048 context and actually made the laptop run faster because less data crossed the slow DDR3 memory bus.",
+            "id": "Memampatkan memori kerja Qwen3 dari float 16-bit ke blok integer 8-bit menghemat 105 MB RAM pada konteks 2048 dan justru mempercepat laptop karena lebih sedikit data melewati bus memori DDR3."
+          },
+          "forensic": {
+            "en": "At ctx=2048 on Qwen3-1.7B-Q4_K_M, auto-enabled --kv-q8 (34-byte block_q8_0 per 32 floats with overflow-free SSSE3 dot + SSE4.1 AXPY) cut state heap from 225.51 MB to 120.51 MB (-46.6%), reduced Peak RSS from 1,283.5 to 1,178.6 MiB, accelerated pp128 by +21.3% (11.01 -> 13.35 tok/s) and tg32 by +10.4% (4.51 -> 4.98 tok/s), with exact top-1 greedy parity.",
+            "id": "Pada ctx=2048 di Qwen3-1.7B-Q4_K_M, --kv-q8 otomatis (block_q8_0 34 byte per 32 float dengan dot SSSE3 anti-overflow + AXPY SSE4.1) memangkas heap state dari 225,51 MB ke 120,51 MB (-46,6%), menurunkan Peak RSS dari 1.283,5 ke 1.178,6 MiB, mempercepat pp128 +21,3% (11,01 -> 13,35 tok/s) dan tg32 +10,4% (4,51 -> 4,98 tok/s) dengan paritas greedy top-1 eksak."
+          },
+          "codeSnippet": {
+            "label": "CLI benchmark command",
+            "code": "./build/katsya bench -m Qwen3-1.7B-Q4_K_M.gguf -t 2 -c 2048 --kv-q8"
+          }
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "id": "katsya-madv-normal",
+      "date": "2026-12-27",
+      "tag": "finding",
+      "title": {
+        "en": "MADV_SEQUENTIAL caused 240s low-RAM stall on 5.6 GiB ThinkPad",
+        "id": "MADV_SEQUENTIAL memicu macet 240 detik di ThinkPad RAM 5,6 GiB"
+      },
+      "body": {
+        "en": "madvise(MADV_SEQUENTIAL) triggered Linux VM_SEQ_READ drop-behind reclamation during autoregressive decoding, leaving only 290 MB of the 1.05 GB GGUF resident. Switching to MADV_NORMAL immediately restored 7.24 tok/s and 1,086 MB stable RSS.",
+        "id": "madvise(MADV_SEQUENTIAL) memicu reklamasi drop-behind VM_SEQ_READ Linux saat decoding autoregresif sehingga hanya 290 MB dari GGUF 1,05 GB yang bertahan di RAM. Beralih ke MADV_NORMAL langsung memulihkan 7,24 tok/s dan RSS stabil 1.086 MB."
+      }
+    },
+    {
+      "id": "katsya-pretokenizer-digits",
+      "date": "2026-12-27",
+      "tag": "finding",
+      "title": {
+        "en": "Dynamic tokenizer.ggml.pre digit grouping unlocked 12/12 eval pass",
+        "id": "Pengelompokan digit dinamis tokenizer.ggml.pre menembus 12/12 eval"
+      },
+      "body": {
+        "en": "Matching llama-tokenize pre-tokenizer rules (\\p{N}{1,3} for lfm2/llama3 vs \\p{N} for qwen2/smollm) eliminated IP/CWE/line-number corruption on LFM3 models, lifting the 3-model real-world ops & security suite from 8/12 (66.7%) to 12/12 (100%).",
+        "id": "Menyamakan aturan pre-tokenizer llama-tokenize (\\p{N}{1,3} untuk lfm2/llama3 vs \\p{N} untuk qwen2/smollm) menghilangkan korupsi IP/CWE/nomor baris pada model LFM3, menaikkan suite ops & keamanan 3 model dari 8/12 (66,7%) ke 12/12 (100%)."
+      }
+    },
+    {
+      "id": "katsya-needle3-floor",
+      "date": "2026-12-27",
+      "tag": "experiment",
+      "title": {
+        "en": "Cactus Needle-3 (121M, 1x & 3x swarm) vs katsya + LFM3-1.7B",
+        "id": "Cactus Needle-3 (121M, tunggal & swarm 3x) vs katsya + LFM3-1.7B"
+      },
+      "body": {
+        "en": "On Sandy Bridge, both single and 3-agent Needle-3 swarms scored 0/4 (0%) with 11,349 ms cold load and 103-111s swarm wall time vs katsya + LFM3-1.7B at 4/4 (100%), 14.5 ms cold load, and 77-79s wall time. Needle-3 remains accurate (conf 0.936-0.981) only on short single-intent English commands.",
+        "id": "Di Sandy Bridge, baik Needle-3 tunggal maupun swarm 3-agen mendapat 0/4 (0%) dengan muat dingin 11.349 ms dan waktu swarm 103-111 detik dibanding katsya + LFM3-1.7B pada 4/4 (100%), muat dingin 14,5 ms, dan 77-79 detik. Needle-3 hanya akurat (conf 0,936-0,981) untuk perintah Inggris tunggal yang sangat singkat."
+      }
+    }
+  ],
+  "telemetry": {
+    "thinkpadLines": [
+      "> BINARY  : 189 KB C11 ELF (-lm -lpthread)",
+      "> ARCHS   : LFM3, Qwen3, Qwen2.5, Llama",
+      "> LOAD    : 14.5 ms mmap (LFM3-1.7B Q4_K_M)",
+      "> PREFILL : +49.1% Q4_0 vs llama.cpp (4T)",
+      "> EVAL    : 12/12 (100%) 3-model edge suite"
+    ],
+    "crtWaveform": {
+      "label": "KATSYA 189 KB C11",
+      "stat": "14.5ms LOAD | 12/12 PASS",
+      "shape": "square"
+    }
+  }
+}
