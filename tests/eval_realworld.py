@@ -14,16 +14,18 @@ import subprocess
 import sys
 import time
 
-KATSYA = "/home/marwhal/katsya/build/katsya"
-FIXTURES = "/home/marwhal/katsya/tests/fixtures"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KATSYA = os.environ.get("KATSYA_AGENT_BIN", os.path.join(ROOT, "build", "katsya-agent"))
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
+MODEL_DIR = os.environ.get("KATSYA_MODEL_DIR", os.path.expanduser("~/models"))
 
 MODELS = [
-    ("LFM3-1.7B-Q4_K_M",    "/home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf"),
-    ("LFM3-VL-2B-Q4_0",     "/home/marwhal/models/lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf"),
-    ("Qwen3-1.7B-Q4_K_M",   "/home/marwhal/models/bench-tmp/Qwen3-1.7B-Q4_K_M.gguf"),
-    ("Qwen2.5-1.5B-Q4_K_M", "/home/marwhal/models/qwen2.5-1.5b/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"),
-    ("Llama-3.2-1B-Q4_K_M", "/home/marwhal/models/llama-3.2-1b/Llama-3.2-1B-Instruct-Q4_K_M.gguf"),
-    ("SmolLM2-1.7B-Q4_K_M", "/home/marwhal/models/smollm2-1.7b/SmolLM2-1.7B-Instruct-Q4_K_M.gguf"),
+    ("LFM3-1.7B-Q4_K_M",    os.path.join(MODEL_DIR, "lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf")),
+    ("LFM3-VL-2B-Q4_0",     os.path.join(MODEL_DIR, "lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf")),
+    ("Qwen3-1.7B-Q4_K_M",   os.path.join(MODEL_DIR, "bench-tmp/Qwen3-1.7B-Q4_K_M.gguf")),
+    ("Qwen2.5-1.5B-Q4_K_M", os.path.join(MODEL_DIR, "qwen2.5-1.5b/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf")),
+    ("Llama-3.2-1B-Q4_K_M", os.path.join(MODEL_DIR, "llama-3.2-1b/Llama-3.2-1B-Instruct-Q4_K_M.gguf")),
+    ("SmolLM2-1.7B-Q4_K_M", os.path.join(MODEL_DIR, "smollm2-1.7b/SmolLM2-1.7B-Instruct-Q4_K_M.gguf")),
 ]
 
 TASKS = [
@@ -104,7 +106,7 @@ def score_task(tid, stdout, stderr):
 
 def main():
     round_label = sys.argv[1] if len(sys.argv) > 1 else "round1"
-    out_path = sys.argv[2] if len(sys.argv) > 2 else f"/home/marwhal/katsya/tests/eval_{round_label}.json"
+    out_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "tests", f"eval_{round_label}.json")
     only_filter = sys.argv[3] if len(sys.argv) > 3 else ""
     results = []
 

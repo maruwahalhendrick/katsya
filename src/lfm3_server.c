@@ -1,12 +1,14 @@
 #include "lfm3_server.h"
-#include "lfm3_agent.h"
+#include "lfm3_json.h"
 #include "lfm3_sampler.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,59 +18,37 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_srv_stop = 0;
-static uint64_t g_req_seq = 0;
 
 static void srv_sig_handler(int sig) {
     (void)sig;
     g_srv_stop = 1;
 }
 
-/* ==================== Dynamic String Builder ==================== */
+typedef struct {
+    lfm3_ctx_t              *ctx;
+    const lfm3_model_t      *m;
+    const lfm3_tokenizer_t  *tok;
+    const lfm3_server_cfg_t *cfg;
+    pthread_mutex_t          infer_mu;
+    _Atomic int              infer_busy;
+    _Atomic int              active_conns;
+    _Atomic uint64_t         req_seq;
+} srv_state_t;
 
 typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
-    bool   oom;
-} ssb_t;
+    srv_state_t *st;
+    int          cfd;
+} srv_conn_t;
 
-static void ssb_init(ssb_t *b, size_t cap) {
-    b->cap  = cap > 64 ? cap : 64;
-    b->data = (char *)malloc(b->cap);
-    b->len  = 0;
-    b->oom  = (b->data == NULL);
-    if (b->data) b->data[0] = '\0';
-}
-
-static bool ssb_grow(ssb_t *b, size_t extra) {
-    if (b->oom) return false;
-    size_t need = b->len + extra + 1;
-    if (need <= b->cap) return true;
-    size_t nc = b->cap;
-    while (nc < need) nc *= 2;
-    char *p = (char *)realloc(b->data, nc);
-    if (!p) { b->oom = true; return false; }
-    b->data = p;
-    b->cap  = nc;
-    return true;
-}
-
-static void ssb_addn(ssb_t *b, const char *s, size_t n) {
-    if (!s || n == 0 || !ssb_grow(b, n)) return;
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-static void ssb_add(ssb_t *b, const char *s) {
-    if (s) ssb_addn(b, s, strlen(s));
-}
-
-static void ssb_free(ssb_t *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = b->cap = 0;
-}
+/* Reuse the single shared string builder & JSON walkers from lfm3_json.c */
+typedef katsya_sb_t ssb_t;
+#define ssb_init          katsya_sb_init
+#define ssb_addn          katsya_sb_append_n
+#define ssb_add           katsya_sb_append
+#define ssb_free          katsya_sb_free
+#define srv_skip_str      lfm3_json_skip_str
+#define srv_skip_val      lfm3_json_skip_val
+#define srv_find_top_key  lfm3_json_find_key
 
 /* ==================== Safe Socket I/O ==================== */
 
@@ -85,16 +65,27 @@ static bool send_all(int fd, const char *buf, size_t len) {
     return true;
 }
 
-static void send_http_json(int fd, int status, const char *status_text, const char *json_body) {
+static void send_http_json_cors(int fd, int status, const char *status_text,
+                                const char *json_body, const char *cors_origin) {
     size_t blen = strlen(json_body);
-    char hdr[512];
-    int hlen = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n",
-        status, status_text, blen);
+    char hdr[768];
+    int hlen;
+    if (cors_origin && cors_origin[0]) {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Access-Control-Allow-Origin: %s\r\n"
+            "Connection: close\r\n\r\n",
+            status, status_text, blen, cors_origin);
+    } else {
+        hlen = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 %d %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n\r\n",
+            status, status_text, blen);
+    }
     if (hlen > 0 && (size_t)hlen < sizeof(hdr)) {
         if (send_all(fd, hdr, (size_t)hlen)) {
             send_all(fd, json_body, blen);
@@ -102,64 +93,7 @@ static void send_http_json(int fd, int status, const char *status_text, const ch
     }
 }
 
-/* ==================== Depth-Aware JSON Array/Object Walkers ==================== */
-
-static const char *srv_skip_str(const char *p) {
-    if (*p != '"') return p;
-    p++;
-    while (*p) {
-        if (*p == '\\') p += p[1] ? 2 : 1;
-        else if (*p == '"') return p + 1;
-        else p++;
-    }
-    return p;
-}
-
-static const char *srv_skip_val(const char *p) {
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p == '"') return srv_skip_str(p);
-    if (*p == '{' || *p == '[') {
-        char op = *p, cl = (op == '{') ? '}' : ']';
-        int depth = 0;
-        while (*p) {
-            if (*p == '"') { p = srv_skip_str(p); continue; }
-            if (*p == op) depth++;
-            else if (*p == cl) {
-                depth--; p++;
-                if (depth == 0) return p;
-                continue;
-            }
-            p++;
-        }
-        return p;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
-    return p;
-}
-
-static const char *srv_find_top_key(const char *obj, const char *key) {
-    size_t klen = strlen(key);
-    const char *p = obj;
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p != '{') return NULL;
-    p++;
-    while (*p) {
-        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
-        if (*p == '}' || *p == '\0' || *p != '"') break;
-        const char *ks = p + 1;
-        const char *ae = srv_skip_str(p);
-        if (ae <= ks || *(ae - 1) != '"') break;
-        size_t len = (size_t)((ae - 1) - ks);
-        p = ae;
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (*p != ':') break;
-        p++;
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (len == klen && memcmp(ks, key, klen) == 0) return p;
-        p = srv_skip_val(p);
-    }
-    return NULL;
-}
+#define send_http_json(fd, st, txt, body) send_http_json_cors((fd), (st), (txt), (body), cfg ? cfg->cors_origin : NULL)
 
 /* Extract message content supporting BOTH string and OpenAI content-parts array [{"type":"text","text":"..."}] */
 static void append_message_content(ssb_t *dst, const char *msg_obj) {
@@ -485,9 +419,11 @@ static bool send_sse_delta(int cfd, const char *req_id, long ts, const char *mna
     return ok;
 }
 
-static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t *m,
-                                    const lfm3_tokenizer_t *tok, const lfm3_server_cfg_t *cfg,
-                                    const char *body) {
+static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) {
+    lfm3_ctx_t *ctx = st->ctx;
+    const lfm3_model_t *m = st->m;
+    const lfm3_tokenizer_t *tok = st->tok;
+    const lfm3_server_cfg_t *cfg = st->cfg;
     float temp = 0.1f, top_p = 0.95f;
     int top_k = 40, max_tokens = 512;
     bool stream = false;
@@ -540,12 +476,13 @@ static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t
     if (avail_gen < 1) avail_gen = 1;
     if (max_tokens > avail_gen) max_tokens = avail_gen;
 
+    uint64_t seq = atomic_fetch_add_explicit(&st->req_seq, 1, memory_order_relaxed) + 1;
     lfm3_sampler_t sampler;
-    lfm3_sampler_init(&sampler, temp, top_k, top_p, 0.0f, 1.1f, (uint64_t)time(NULL) ^ (++g_req_seq));
+    lfm3_sampler_init(&sampler, temp, top_k, top_p, 0.0f, 1.1f, (uint64_t)time(NULL) ^ seq);
 
     char req_id[64];
     long ts = (long)time(NULL);
-    snprintf(req_id, sizeof(req_id), "chatcmpl-katsya-%ld-%llu", ts, (unsigned long long)g_req_seq);
+    snprintf(req_id, sizeof(req_id), "chatcmpl-katsya-%ld-%llu", ts, (unsigned long long)seq);
     char *mname_esc = lfm3_json_escape(cfg->model_name ? cfg->model_name : "katsya");
 
     int32_t *gen = (int32_t *)malloc((size_t)max_tokens * sizeof(int32_t));
@@ -554,12 +491,22 @@ static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t
     bool hit_eos = false;
 
     if (stream) {
-        const char *sse_hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream\r\n"
-            "Cache-Control: no-cache\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
+        char sse_hdr[512];
+        if (cfg->cors_origin && cfg->cors_origin[0]) {
+            snprintf(sse_hdr, sizeof(sse_hdr),
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Access-Control-Allow-Origin: %s\r\n"
+                "Connection: close\r\n\r\n",
+                cfg->cors_origin);
+        } else {
+            snprintf(sse_hdr, sizeof(sse_hdr),
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n");
+        }
         bool alive = send_all(cfd, sse_hdr, strlen(sse_hdr));
 
         /* Initial role chunk */
@@ -689,7 +636,7 @@ static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t
                          "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
                          "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"call_%llu_%d\","
                          "\"type\":\"function\",\"function\":{\"name\":\"",
-                         req_id, ts, mname_esc, c, (unsigned long long)g_req_seq, c);
+                         req_id, ts, mname_esc, c, (unsigned long long)seq, c);
                 ssb_add(&tc_ev, hdr);
                 ssb_add(&tc_ev, ne);
                 ssb_add(&tc_ev, "\",\"arguments\":\"");
@@ -767,7 +714,7 @@ static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t
                 char *ae = lfm3_json_escape(calls[c].arguments_json);
                 char cid[128];
                 snprintf(cid, sizeof(cid), "{\"id\":\"call_%llu_%d\",\"type\":\"function\",\"function\":{\"name\":\"",
-                         (unsigned long long)g_req_seq, c);
+                         (unsigned long long)seq, c);
                 ssb_add(&resp, cid);
                 ssb_add(&resp, ne);
                 ssb_add(&resp, "\",\"arguments\":\"");
@@ -795,6 +742,136 @@ static void handle_chat_completions(int cfd, lfm3_ctx_t *ctx, const lfm3_model_t
     free(mname_esc);
 }
 
+static void *srv_conn_worker(void *arg) {
+    srv_conn_t *conn = (srv_conn_t *)arg;
+    srv_state_t *st  = conn->st;
+    int cfd          = conn->cfd;
+    free(conn);
+
+    const lfm3_server_cfg_t *cfg = st->cfg;
+    const size_t MAX_REQ = 2 * 1024 * 1024;
+    char *req = (char *)malloc(MAX_REQ);
+    if (!req) {
+        send_http_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"oom\"}}");
+        close(cfd);
+        atomic_fetch_sub_explicit(&st->active_conns, 1, memory_order_release);
+        return NULL;
+    }
+
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    size_t total = 0;
+    size_t content_len = 0;
+    bool is_chunked = false;
+    bool too_large = false;
+    char *hdr_end = NULL;
+
+    while (total + 1 < MAX_REQ) {
+        ssize_t r = recv(cfd, req + total, MAX_REQ - 1 - total, 0);
+        if (r <= 0) break;
+        total += (size_t)r;
+        req[total] = '\0';
+        if (!hdr_end) {
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                const char *line = req;
+                while (line < hdr_end) {
+                    if (strncasecmp(line, "Content-Length:", 15) == 0) {
+                        content_len = (size_t)strtoul(line + 15, NULL, 10);
+                    } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
+                               strcasestr(line, "chunked") && strcasestr(line, "chunked") < hdr_end) {
+                        is_chunked = true;
+                    }
+                    const char *nl = strstr(line, "\r\n");
+                    if (!nl) break;
+                    line = nl + 2;
+                }
+                size_t hdr_bytes = (size_t)((hdr_end + 4) - req);
+                if (!is_chunked && (content_len >= MAX_REQ || hdr_bytes >= MAX_REQ - content_len)) {
+                    too_large = true;
+                    break;
+                }
+            }
+        }
+        if (hdr_end) {
+            char *body_start = hdr_end + 4;
+            size_t body_have = total - (size_t)(body_start - req);
+            if (is_chunked) {
+                if (strstr(body_start, "\r\n0\r\n\r\n") || strncmp(body_start, "0\r\n\r\n", 5) == 0) break;
+            } else if (body_have >= content_len) {
+                body_start[content_len] = '\0';
+                break;
+            }
+        }
+    }
+
+    if (too_large) {
+        send_http_json(cfd, 413, "Payload Too Large", "{\"error\":{\"message\":\"request exceeds 2MB limit\"}}");
+    } else if (total > 0) {
+        char method[16] = {0}, path[256] = {0};
+        sscanf(req, "%15s %255s", method, path);
+        char *qmark = strchr(path, '?');
+        if (qmark) *qmark = '\0';
+
+        if (strcmp(method, "OPTIONS") == 0) {
+            char opt_resp[512];
+            if (cfg->cors_origin && cfg->cors_origin[0]) {
+                snprintf(opt_resp, sizeof(opt_resp),
+                    "HTTP/1.1 204 No Content\r\n"
+                    "Access-Control-Allow-Origin: %s\r\n"
+                    "Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key\r\n"
+                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    "Connection: close\r\n\r\n",
+                    cfg->cors_origin);
+            } else {
+                snprintf(opt_resp, sizeof(opt_resp),
+                    "HTTP/1.1 204 No Content\r\n"
+                    "Connection: close\r\n\r\n");
+            }
+            send_all(cfd, opt_resp, strlen(opt_resp));
+        } else if (strcmp(path, "/health") == 0) {
+            /* Non-blocking even while a completion holds infer_mu */
+            bool busy = atomic_load_explicit(&st->infer_busy, memory_order_acquire) != 0;
+            char hbody[128];
+            snprintf(hbody, sizeof(hbody), "{\"status\":\"ok\",\"engine\":\"katsya\",\"busy\":%s}",
+                     busy ? "true" : "false");
+            send_http_json(cfd, 200, "OK", hbody);
+        } else if (!check_bearer_auth(req, cfg->api_key)) {
+            send_http_json(cfd, 401, "Unauthorized", "{\"error\":{\"message\":\"invalid bearer token\"}}");
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+            char *me = lfm3_json_escape(cfg->model_name ? cfg->model_name : "katsya");
+            ssb_t mb; ssb_init(&mb, strlen(me) + 128);
+            ssb_add(&mb, "{\"object\":\"list\",\"data\":[{\"id\":\"");
+            ssb_add(&mb, me);
+            ssb_add(&mb, "\",\"object\":\"model\",\"owned_by\":\"katsya\"}]}");
+            send_http_json(cfd, 200, "OK", mb.data);
+            ssb_free(&mb);
+            free(me);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0 && hdr_end) {
+            char *raw_body = hdr_end + 4;
+            char *decoded = is_chunked ? decode_chunked_body(raw_body, total - (size_t)(raw_body - req)) : NULL;
+            const char *body_use = is_chunked ? (decoded ? decoded : "") : raw_body;
+
+            pthread_mutex_lock(&st->infer_mu);
+            atomic_store_explicit(&st->infer_busy, 1, memory_order_release);
+            handle_chat_completions(cfd, st, body_use);
+            atomic_store_explicit(&st->infer_busy, 0, memory_order_release);
+            pthread_mutex_unlock(&st->infer_mu);
+
+            free(decoded);
+        } else {
+            send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
+        }
+    }
+
+    free(req);
+    close(cfd);
+    atomic_fetch_sub_explicit(&st->active_conns, 1, memory_order_release);
+    return NULL;
+}
+
 int lfm3_server_run(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_tokenizer_t *tok,
                     const lfm3_server_cfg_t *cfg) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -820,124 +897,71 @@ int lfm3_server_run(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_tokenizer
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("[server] bind"); close(sfd); return -1; }
     if (listen(sfd, 16) != 0) { perror("[server] listen"); close(sfd); return -1; }
 
-    signal(SIGINT, srv_sig_handler);
-    signal(SIGTERM, srv_sig_handler);
+    g_srv_stop = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = srv_sig_handler;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
-    fprintf(stderr, "[katsya-server] Listening on http://%s:%d/v1 (model=%s, auth=%s, SIMD=%s)\n",
+    srv_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.ctx = ctx;
+    st.m   = m;
+    st.tok = tok;
+    st.cfg = cfg;
+    pthread_mutex_init(&st.infer_mu, NULL);
+    atomic_init(&st.infer_busy, 0);
+    atomic_init(&st.active_conns, 0);
+    atomic_init(&st.req_seq, 0);
+
+    fprintf(stderr, "[katsya-server] Listening on http://%s:%d/v1 (model=%s, auth=%s, cors=%s, SIMD=%s)\n",
             bind_host, cfg->port > 0 ? cfg->port : 8081,
             cfg->model_name ? cfg->model_name : "katsya",
             (cfg->api_key && cfg->api_key[0]) ? "Bearer" : "none",
+            (cfg->cors_origin && cfg->cors_origin[0]) ? cfg->cors_origin : "disabled",
             lfm3_simd_info());
 
-    const size_t MAX_REQ = 2 * 1024 * 1024;
-    char *req = (char *)malloc(MAX_REQ);
-    if (!req) { close(sfd); return -1; }
-
+    const int MAX_CONNS = 16;
     while (!g_srv_stop) {
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
-
-        struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-        size_t total = 0;
-        size_t content_len = 0;
-        bool is_chunked = false;
-        bool too_large = false;
-        char *hdr_end = NULL;
-
-        while (total + 1 < MAX_REQ) {
-            ssize_t r = recv(cfd, req + total, MAX_REQ - 1 - total, 0);
-            if (r <= 0) break;
-            total += (size_t)r;
-            req[total] = '\0';
-            if (!hdr_end) {
-                hdr_end = strstr(req, "\r\n\r\n");
-                if (hdr_end) {
-                    const char *line = req;
-                    while (line < hdr_end) {
-                        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-                            content_len = (size_t)strtoul(line + 15, NULL, 10);
-                        } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
-                                   strcasestr(line, "chunked") && strcasestr(line, "chunked") < hdr_end) {
-                            is_chunked = true;
-                        }
-                        const char *nl = strstr(line, "\r\n");
-                        if (!nl) break;
-                        line = nl + 2;
-                    }
-                    if (!is_chunked && (size_t)((hdr_end + 4) - req) + content_len >= MAX_REQ) {
-                        too_large = true;
-                        break;
-                    }
-                }
-            }
-            if (hdr_end) {
-                char *body_start = hdr_end + 4;
-                size_t body_have = total - (size_t)(body_start - req);
-                if (is_chunked) {
-                    if (strstr(body_start, "\r\n0\r\n\r\n") || strncmp(body_start, "0\r\n\r\n", 5) == 0) break;
-                } else if (body_have >= content_len) {
-                    body_start[content_len] = '\0';
-                    break;
-                }
-            }
-        }
-
-        if (too_large) {
-            send_http_json(cfd, 413, "Payload Too Large", "{\"error\":{\"message\":\"request exceeds 2MB limit\"}}");
+        int cur = atomic_fetch_add_explicit(&st.active_conns, 1, memory_order_acq_rel);
+        if (cur >= MAX_CONNS) {
+            atomic_fetch_sub_explicit(&st.active_conns, 1, memory_order_release);
+            send_http_json_cors(cfd, 503, "Service Unavailable",
+                                "{\"error\":{\"message\":\"too many concurrent connections\"}}",
+                                cfg->cors_origin);
             close(cfd);
             continue;
         }
-        if (total == 0) { close(cfd); continue; }
-
-        char method[16] = {0}, path[256] = {0};
-        sscanf(req, "%15s %255s", method, path);
-        char *qmark = strchr(path, '?');
-        if (qmark) *qmark = '\0';
-
-        if (strcmp(method, "OPTIONS") == 0) {
-            const char *opt_resp =
-                "HTTP/1.1 204 No Content\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Authorization, Content-Type, x-api-key\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Connection: close\r\n\r\n";
-            send_all(cfd, opt_resp, strlen(opt_resp));
-        } else if (strcmp(path, "/health") == 0) {
-            send_http_json(cfd, 200, "OK", "{\"status\":\"ok\",\"engine\":\"katsya\"}");
-        } else if (!check_bearer_auth(req, cfg->api_key)) {
-            send_http_json(cfd, 401, "Unauthorized", "{\"error\":{\"message\":\"invalid bearer token\"}}");
-        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-            char *me = lfm3_json_escape(cfg->model_name ? cfg->model_name : "katsya");
-            ssb_t mb; ssb_init(&mb, strlen(me) + 128);
-            ssb_add(&mb, "{\"object\":\"list\",\"data\":[{\"id\":\"");
-            ssb_add(&mb, me);
-            ssb_add(&mb, "\",\"object\":\"model\",\"owned_by\":\"katsya\"}]}");
-            send_http_json(cfd, 200, "OK", mb.data);
-            ssb_free(&mb);
-            free(me);
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0 && hdr_end) {
-            char *raw_body = hdr_end + 4;
-            if (is_chunked) {
-                char *decoded = decode_chunked_body(raw_body, total - (size_t)(raw_body - req));
-                handle_chat_completions(cfd, ctx, m, tok, cfg, decoded ? decoded : "");
-                free(decoded);
-            } else {
-                handle_chat_completions(cfd, ctx, m, tok, cfg, raw_body);
-            }
-        } else {
-            send_http_json(cfd, 404, "Not Found", "{\"error\":{\"message\":\"not found\"}}");
+        srv_conn_t *conn = (srv_conn_t *)malloc(sizeof(srv_conn_t));
+        if (!conn) {
+            atomic_fetch_sub_explicit(&st.active_conns, 1, memory_order_release);
+            close(cfd);
+            continue;
         }
-
-        close(cfd);
+        conn->st  = &st;
+        conn->cfd = cfd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, srv_conn_worker, conn) != 0) {
+            free(conn);
+            atomic_fetch_sub_explicit(&st.active_conns, 1, memory_order_release);
+            close(cfd);
+            continue;
+        }
+        pthread_detach(th);
     }
 
-    free(req);
     close(sfd);
+    /* Wait for all in-flight handlers to finish before caller destroys ctx */
+    while (atomic_load_explicit(&st.active_conns, memory_order_acquire) > 0) {
+        struct timespec ts_wait = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+        nanosleep(&ts_wait, NULL);
+    }
+    pthread_mutex_destroy(&st.infer_mu);
     return 0;
 }

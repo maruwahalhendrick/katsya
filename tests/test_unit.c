@@ -1,21 +1,177 @@
+#include "katsya.h"
 #include "lfm3_gguf.h"
 #include "lfm3_quant.h"
+#include "lfm3_pool.h"
 #include "lfm3_tokenizer.h"
 #include "lfm3_model.h"
+#include "lfm3_json.h"
 #include "lfm3_agent.h"
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-#define MODEL_Q4KM  "/home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf"
-#define MODEL_Q40   "/home/marwhal/models/lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf"
-#define MODEL_QWEN3 "/home/marwhal/models/bench-tmp/Qwen3-1.7B-Q4_K_M.gguf"
-#define MODEL_LLAMA "/home/marwhal/models/llama-3.2-1b/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-#define MODEL_QWEN2 "/home/marwhal/models/qwen2.5-1.5b/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf"
-#define MODEL_SMOL  "/home/marwhal/models/smollm2-1.7b/SmolLM2-1.7B-Instruct-Q4_K_M.gguf"
+/* ==================== Synthetic GGUF v3 Writer (Hermetic Fixture) ==================== */
+
+typedef struct {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+} buf_t;
+
+static void buf_put(buf_t *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 4096;
+        while (nc < b->len + n) nc *= 2;
+        b->buf = (uint8_t *)realloc(b->buf, nc);
+        assert(b->buf != NULL);
+        b->cap = nc;
+    }
+    memcpy(b->buf + b->len, src, n);
+    b->len += n;
+}
+
+static void buf_u32(buf_t *b, uint32_t v) { buf_put(b, &v, 4); }
+static void buf_u64(buf_t *b, uint64_t v) { buf_put(b, &v, 8); }
+static void buf_f32(buf_t *b, float v)    { buf_put(b, &v, 4); }
+static void buf_str(buf_t *b, const char *s) {
+    uint64_t l = (uint64_t)strlen(s);
+    buf_u64(b, l);
+    buf_put(b, s, (size_t)l);
+}
+static void buf_kv_str(buf_t *b, const char *k, const char *v) {
+    buf_str(b, k); buf_u32(b, GGUF_TYPE_STRING); buf_str(b, v);
+}
+static void buf_kv_u32(buf_t *b, const char *k, uint32_t v) {
+    buf_str(b, k); buf_u32(b, GGUF_TYPE_UINT32); buf_u32(b, v);
+}
+static void buf_kv_f32(buf_t *b, const char *k, float v) {
+    buf_str(b, k); buf_u32(b, GGUF_TYPE_FLOAT32); buf_f32(b, v);
+}
+static void buf_pad(buf_t *b, size_t align) {
+    while (b->len % align != 0) { uint8_t z = 0; buf_put(b, &z, 1); }
+}
+
+static void write_file_bytes(const char *path, const uint8_t *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(data, 1, len, f) == len);
+    fclose(f);
+}
+
+/* Build a complete, valid ~180 KB Qwen3 GGUF v3 mini-model (2 layers, embd=64, ff=128, vocab=32) */
+static void build_synthetic_qwen3_gguf(const char *path) {
+    const uint32_t N_LAYER = 2;
+    const uint32_t N_EMBD  = 64;
+    const uint32_t N_FF    = 128;
+    const uint32_t N_HEAD  = 2;
+    const uint32_t N_KV    = 1;
+    const uint32_t HD      = 32;
+    const uint32_t VOCAB   = 32;
+
+    /* 26 ASCII single-char tokens + 6 special tokens = 32 tokens */
+    static const char *tokens[32] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", " ",
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+        "k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
+        "u", "v", "w", "x", "y", "z"
+    };
+
+    typedef struct { const char *name; uint32_t nd; uint64_t d0, d1; size_t off; size_t nbytes; } tspec_t;
+    tspec_t specs[64];
+    int nt = 0;
+    size_t cur_off = 0;
+    #define ADD_T(nm, ndim, x0, x1) do { \
+        size_t nb = (size_t)(x0) * (size_t)((ndim) > 1 ? (x1) : 1) * 4; \
+        specs[nt++] = (tspec_t){ (nm), (ndim), (x0), (x1), cur_off, nb }; \
+        cur_off = (cur_off + nb + 31) & ~(size_t)31; \
+    } while (0)
+
+    ADD_T("token_embd.weight",  2, N_EMBD, VOCAB);
+    ADD_T("output_norm.weight", 1, N_EMBD, 1);
+
+    char tnames[2][12][64];
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        snprintf(tnames[il][0],  64, "blk.%u.attn_norm.weight", il);   ADD_T(tnames[il][0],  1, N_EMBD, 1);
+        snprintf(tnames[il][1],  64, "blk.%u.attn_q.weight", il);      ADD_T(tnames[il][1],  2, N_EMBD, N_HEAD * HD);
+        snprintf(tnames[il][2],  64, "blk.%u.attn_k.weight", il);      ADD_T(tnames[il][2],  2, N_EMBD, N_KV * HD);
+        snprintf(tnames[il][3],  64, "blk.%u.attn_v.weight", il);      ADD_T(tnames[il][3],  2, N_EMBD, N_KV * HD);
+        snprintf(tnames[il][4],  64, "blk.%u.attn_output.weight", il); ADD_T(tnames[il][4],  2, N_HEAD * HD, N_EMBD);
+        snprintf(tnames[il][5],  64, "blk.%u.attn_q_norm.weight", il); ADD_T(tnames[il][5],  1, HD, 1);
+        snprintf(tnames[il][6],  64, "blk.%u.attn_k_norm.weight", il); ADD_T(tnames[il][6],  1, HD, 1);
+        snprintf(tnames[il][7],  64, "blk.%u.ffn_norm.weight", il);    ADD_T(tnames[il][7],  1, N_EMBD, 1);
+        snprintf(tnames[il][8],  64, "blk.%u.ffn_gate.weight", il);    ADD_T(tnames[il][8],  2, N_EMBD, N_FF);
+        snprintf(tnames[il][9],  64, "blk.%u.ffn_up.weight", il);      ADD_T(tnames[il][9],  2, N_EMBD, N_FF);
+        snprintf(tnames[il][10], 64, "blk.%u.ffn_down.weight", il);    ADD_T(tnames[il][10], 2, N_FF, N_EMBD);
+    }
+    #undef ADD_T
+
+    buf_t b = {0};
+    buf_put(&b, "GGUF", 4);
+    buf_u32(&b, 3);
+    buf_u64(&b, (uint64_t)nt);
+    buf_u64(&b, 14); /* n_kv */
+
+    buf_kv_str(&b, "general.architecture", "qwen3");
+    buf_kv_u32(&b, "qwen3.block_count", N_LAYER);
+    buf_kv_u32(&b, "qwen3.embedding_length", N_EMBD);
+    buf_kv_u32(&b, "qwen3.feed_forward_length", N_FF);
+    buf_kv_u32(&b, "qwen3.attention.head_count", N_HEAD);
+    buf_kv_u32(&b, "qwen3.attention.head_count_kv", N_KV);
+    buf_kv_u32(&b, "qwen3.attention.key_length", HD);
+    buf_kv_u32(&b, "qwen3.context_length", 256);
+    buf_kv_f32(&b, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+    buf_kv_f32(&b, "qwen3.rope.freq_base", 1000000.0f);
+    buf_kv_str(&b, "tokenizer.ggml.pre", "qwen2");
+    buf_kv_u32(&b, "tokenizer.ggml.eos_token_id", 0);
+
+    /* tokenizer.ggml.tokens array */
+    buf_str(&b, "tokenizer.ggml.tokens");
+    buf_u32(&b, GGUF_TYPE_ARRAY);
+    buf_u32(&b, GGUF_TYPE_STRING);
+    buf_u64(&b, VOCAB);
+    for (uint32_t i = 0; i < VOCAB; i++) buf_str(&b, tokens[i]);
+
+    /* tokenizer.ggml.token_type array (1=normal, 3=control) */
+    buf_str(&b, "tokenizer.ggml.token_type");
+    buf_u32(&b, GGUF_TYPE_ARRAY);
+    buf_u32(&b, GGUF_TYPE_INT32);
+    buf_u64(&b, VOCAB);
+    for (uint32_t i = 0; i < VOCAB; i++) buf_u32(&b, i < 5 ? 3u : 1u);
+
+    /* Tensor table */
+    for (int i = 0; i < nt; i++) {
+        buf_str(&b, specs[i].name);
+        buf_u32(&b, specs[i].nd);
+        buf_u64(&b, specs[i].d0);
+        if (specs[i].nd > 1) buf_u64(&b, specs[i].d1);
+        buf_u32(&b, GGML_TYPE_F32);
+        buf_u64(&b, specs[i].off);
+    }
+
+    buf_pad(&b, 32);
+    uint8_t *payload = (uint8_t *)calloc(1, cur_off);
+    assert(payload != NULL);
+    for (int i = 0; i < nt; i++) {
+        float *fp = (float *)(payload + specs[i].off);
+        size_t n_el = specs[i].nbytes / 4;
+        bool is_norm = (strstr(specs[i].name, "norm") != NULL);
+        for (size_t k = 0; k < n_el; k++) {
+            fp[k] = is_norm ? 1.0f : (sinf((float)(i * 31 + k) * 0.13f) * 0.08f);
+        }
+    }
+    buf_put(&b, payload, cur_off);
+    free(payload);
+
+    write_file_bytes(path, b.buf, b.len);
+    free(b.buf);
+}
+
+/* ==================== Unit Tests ==================== */
 
 static void test_fp16_lut(void) {
     lfm3_quant_init();
@@ -26,215 +182,6 @@ static void test_fp16_lut(void) {
         assert(fabsf(r - vals[i]) <= fabsf(vals[i]) * 1e-3f + 1e-5f);
     }
     printf("[PASS] test_fp16_lut\n");
-}
-
-static void test_quant_kernels_against_real_gguf(void) {
-    gguf_file_t g;
-    assert(gguf_open(&g, MODEL_Q4KM) == 0);
-    lfm3_model_t m;
-    assert(lfm3_model_load(&m, &g) == 0);
-
-    const int K = m.h.n_embd; /* 2048 */
-    float *act = (float *)malloc((size_t)K * sizeof(float));
-    float *row0 = (float *)malloc((size_t)K * sizeof(float));
-    float *row1 = (float *)malloc((size_t)K * sizeof(float));
-    block_q8_K *aq8k = (block_q8_K *)malloc((size_t)(K / QK_K) * sizeof(block_q8_K));
-    for (int i = 0; i < K; i++) act[i] = sinf((float)i * 0.037f) * 0.75f;
-    lfm3_quantize_row_q8_K(act, aq8k, K);
-
-    /* Test Q4_K kernel on blk.0.ffn_gate */
-    const lfm3_weight_t *w4k = &m.layers[0].ffn_gate;
-    assert(w4k->type == GGML_TYPE_Q4_K);
-    const uint8_t *p0 = (const uint8_t *)w4k->data;
-    const uint8_t *p1 = p0 + w4k->row_bytes;
-    lfm3_dequantize_row(GGML_TYPE_Q4_K, p0, row0, K);
-    lfm3_dequantize_row(GGML_TYPE_Q4_K, p1, row1, K);
-    float ref0 = lfm3_vec_dot_f32(K, row0, act);
-    float ref1 = lfm3_vec_dot_f32(K, row1, act);
-    float got0 = lfm3_vec_dot_q4_K_q8_K(K, p0, aq8k);
-    float got2_0 = 0.0f, got2_1 = 0.0f;
-    lfm3_vec_dot_q4_K_q8_K_2row(K, p0, p1, aq8k, &got2_0, &got2_1);
-    float b_out[2] = {0};
-    block_q8_K *acts2 = (block_q8_K *)malloc(2 * (size_t)(K / QK_K) * sizeof(block_q8_K));
-    memcpy(acts2, aq8k, (size_t)(K / QK_K) * sizeof(block_q8_K));
-    memcpy(acts2 + (K / QK_K), aq8k, (size_t)(K / QK_K) * sizeof(block_q8_K));
-    lfm3_vec_dot_q4_K_q8_K_batch(K, p0, acts2, K / QK_K, 2, b_out);
-
-    assert(fabsf(got0 - ref0) < 0.05f);
-    assert(fabsf(got2_0 - got0) < 1e-5f);
-    assert(fabsf(got2_1 - ref1) < 0.05f);
-    assert(fabsf(b_out[0] - got0) < 1e-5f && fabsf(b_out[1] - got0) < 1e-5f);
-    printf("[PASS] test_q4_K (ref0=%.4f got0=%.4f, ref1=%.4f got1=%.4f)\n", ref0, got0, ref1, got2_1);
-
-    /* Test Q6_K kernel on token_embd */
-    const lfm3_weight_t *w6k = &m.tok_embd;
-    assert(w6k->type == GGML_TYPE_Q6_K);
-    const uint8_t *q6_0 = (const uint8_t *)w6k->data + 597 * w6k->row_bytes;
-    const uint8_t *q6_1 = q6_0 + w6k->row_bytes;
-    lfm3_dequantize_row(GGML_TYPE_Q6_K, q6_0, row0, K);
-    lfm3_dequantize_row(GGML_TYPE_Q6_K, q6_1, row1, K);
-    float r6_0 = lfm3_vec_dot_f32(K, row0, act);
-    float r6_1 = lfm3_vec_dot_f32(K, row1, act);
-    float g6_0 = lfm3_vec_dot_q6_K_q8_K(K, q6_0, aq8k);
-    float g6_20 = 0.0f, g6_21 = 0.0f;
-    lfm3_vec_dot_q6_K_q8_K_2row(K, q6_0, q6_1, aq8k, &g6_20, &g6_21);
-    lfm3_vec_dot_q6_K_q8_K_batch(K, q6_0, acts2, K / QK_K, 2, b_out);
-
-    assert(fabsf(g6_0 - r6_0) < 0.05f);
-    assert(fabsf(g6_20 - g6_0) < 1e-5f);
-    assert(fabsf(g6_21 - r6_1) < 0.05f);
-    assert(fabsf(b_out[0] - g6_0) < 1e-5f && fabsf(b_out[1] - g6_0) < 1e-5f);
-    printf("[PASS] test_q6_K (ref0=%.4f got0=%.4f, ref1=%.4f got1=%.4f)\n", r6_0, g6_0, r6_1, g6_21);
-
-    free(acts2); free(aq8k); free(row0); free(row1); free(act);
-    gguf_close(&g);
-
-    /* Test Q4_0 kernel on LFM3-VL-2B-QAD-Q4_0 */
-    if (gguf_open(&g, MODEL_Q40) == 0 && lfm3_model_load(&m, &g) == 0) {
-        const lfm3_weight_t *w40 = &m.layers[0].ffn_gate;
-        assert(w40->type == GGML_TYPE_Q4_0);
-        int K0 = m.h.n_embd;
-        float *a0 = (float *)calloc((size_t)K0, sizeof(float));
-        float *d0 = (float *)calloc((size_t)K0, sizeof(float));
-        float *d1 = (float *)calloc((size_t)K0, sizeof(float));
-        block_q8_0_fast *aq80 = (block_q8_0_fast *)malloc((size_t)(K0 / QK8_0) * sizeof(block_q8_0_fast));
-        for (int i = 0; i < K0; i++) a0[i] = cosf((float)i * 0.051f) * 0.5f;
-        lfm3_quantize_row_q8_0(a0, aq80, K0);
-
-        const uint8_t *r0p = (const uint8_t *)w40->data;
-        const uint8_t *r1p = r0p + w40->row_bytes;
-        lfm3_dequantize_row(GGML_TYPE_Q4_0, r0p, d0, K0);
-        lfm3_dequantize_row(GGML_TYPE_Q4_0, r1p, d1, K0);
-        float rf0 = lfm3_vec_dot_f32(K0, d0, a0);
-        float rf1 = lfm3_vec_dot_f32(K0, d1, a0);
-        float gt0 = lfm3_vec_dot_q4_0_q8_0(K0, r0p, aq80);
-        float gt20 = 0.0f, gt21 = 0.0f;
-        lfm3_vec_dot_q4_0_q8_0_2row(K0, r0p, r1p, aq80, &gt20, &gt21);
-        assert(fabsf(gt0 - rf0) < 0.05f);
-        assert(fabsf(gt20 - gt0) < 1e-4f);
-        assert(fabsf(gt21 - rf1) < 0.05f);
-        printf("[PASS] test_q4_0 (ref0=%.4f got0=%.4f, ref1=%.4f got1=%.4f)\n", rf0, gt0, rf1, gt21);
-        free(aq80); free(d1); free(d0); free(a0);
-        gguf_close(&g);
-    }
-}
-
-static void test_tokenizer_parity(void) {
-    gguf_file_t g;
-    assert(gguf_open(&g, MODEL_Q4KM) == 0);
-    lfm3_tokenizer_t tok;
-    assert(lfm3_tokenizer_init(&tok, &g) == 0);
-
-    /* Gold reference 1 from llama-tokenize: "The capital of France is" -> [597, 5205, 302, 3980, 355] */
-    int32_t ids[64];
-    int n = lfm3_tokenize(&tok, "The capital of France is", 24, ids, 64, true);
-    int32_t exp1[] = {597, 5205, 302, 3980, 355};
-    printf("tok1 (%d):", n);
-    for (int i = 0; i < n; i++) printf(" %d", ids[i]);
-    printf("\n");
-    assert(n == 5);
-    for (int i = 0; i < 5; i++) assert(ids[i] == exp1[i]);
-
-    /* Gold reference 2 from llama-tokenize */
-    const char *s2 = "<|startoftext|><|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>";
-    int32_t exp2[] = {124894, 124899, 5922, 207, 2992, 355, 229, 26, 19, 26, 39, 124900, 207, 124899, 63514, 207, 124901, 124902};
-    int n2 = lfm3_tokenize(&tok, s2, strlen(s2), ids, 64, true);
-    printf("tok2 (%d):", n2);
-    for (int i = 0; i < n2; i++) printf(" %d", ids[i]);
-    printf("\n");
-    assert(n2 == 18);
-    for (int i = 0; i < 18; i++) assert(ids[i] == exp2[i]);
-
-    char *rt = lfm3_detokenize(&tok, ids, n2, false);
-    assert(strcmp(rt, s2) == 0);
-    free(rt);
-
-    /* Gold reference 3: multi-digit grouping \p{N}{1,3} for lfm2 (IPs, line numbers, CWE IDs!) */
-    const char *s3 = "{\"ip\":\"203.0.113.77\",\"line\":14,\"cwe\":\"CWE-798\"}";
-    int32_t exp3[] = {38184, 564, 41565, 12350, 22, 24, 22, 11216, 22, 3055, 24974, 1421, 6380, 1035, 2011, 75, 711, 41565, 43, 23934, 21, 26646, 106654};
-    int n3 = lfm3_tokenize(&tok, s3, strlen(s3), ids, 64, true);
-    assert(n3 == 23);
-    for (int i = 0; i < 23; i++) assert(ids[i] == exp3[i]);
-
-    lfm3_tokenizer_free(&tok);
-    gguf_close(&g);
-    printf("[PASS] test_tokenizer_parity (100%% exact match with llama-tokenize incl. multi-digit \\p{N}{1,3}!)\n");
-}
-
-static void test_tool_parser(void) {
-    lfm3_tool_call_t calls[4];
-
-    const char *t1 = "Let me check.\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"Makefile\", \"start_line\": 1}}</tool_call>";
-    int n1 = lfm3_parse_tool_calls(t1, calls, 4);
-    assert(n1 == 1);
-    assert(strcmp(calls[0].name, "read_file") == 0);
-    char p[64] = {0};
-    assert(lfm3_json_get_string(calls[0].arguments_json, "path", p, sizeof(p)));
-    assert(strcmp(p, "Makefile") == 0);
-    lfm3_tool_calls_free(calls, n1);
-
-    /* Format B with typed int/bool & string parameters */
-    const char *t2 = "<think>Maybe <tool_call>{\"name\":\"bash\"}</tool_call></think>\n"
-                     "<tool_call>\n<function=read_file>\n<parameter=path>\nMakefile\n</parameter>\n"
-                     "<parameter=start_line>\n10\n</parameter>\n</function>\n</tool_call>";
-    int n2 = lfm3_parse_tool_calls(t2, calls, 4);
-    assert(n2 == 1);
-    assert(strcmp(calls[0].name, "read_file") == 0);
-    int sl = 0;
-    assert(lfm3_json_get_int(calls[0].arguments_json, "start_line", &sl) && sl == 10);
-    lfm3_tool_calls_free(calls, n2);
-
-    /* JSON edge cases: escaped trailing backslash \\" + nested depth isolation + \uXXXX */
-    const char *j1 = "{\"outer\": \"C:\\\\\", \"nested\": {\"stream\": true}, \"stream\": false, \"u\": \"\\u0041\\u003c\"}";
-    char sbuf[64] = {0};
-    bool bval = true;
-    assert(lfm3_json_get_string(j1, "outer", sbuf, sizeof(sbuf)) && strcmp(sbuf, "C:\\") == 0);
-    assert(lfm3_json_get_bool(j1, "stream", &bval) && bval == false);
-    assert(lfm3_json_get_string(j1, "u", sbuf, sizeof(sbuf)) && strcmp(sbuf, "A<") == 0);
-
-    /* Tool execution: bash non-zero exit code must NOT be masked as 0 */
-    lfm3_agent_cfg_t acfg = { .work_dir = "/tmp", .safe_mode = false, .bash_timeout_s = 5 };
-    char *bres = lfm3_execute_tool(&acfg, "bash", "{\"command\": \"echo hi && exit 7\"}");
-    int ec = 0;
-    assert(lfm3_json_get_int(bres, "exit_code", &ec) && ec == 7);
-    free(bres);
-
-    /* Self-healing parser: markdown-fenced tool call + bare JSON fallback + JSON extractor */
-    const char *t3 = "<tool_call>\n```json\n{\"name\": \"log_triage\", \"arguments\": {\"file_path\": \"app.log\"}}\n```\n";
-    int n3 = lfm3_parse_tool_calls(t3, calls, 4);
-    assert(n3 == 1 && strcmp(calls[0].name, "log_triage") == 0);
-    lfm3_tool_calls_free(calls, n3);
-
-    const char *t4 = "Sure! {\"name\": \"sys_diag\", \"arguments\": {}}";
-    int n4 = lfm3_parse_tool_calls(t4, calls, 4);
-    assert(n4 == 1 && strcmp(calls[0].name, "sys_diag") == 0);
-    lfm3_tool_calls_free(calls, n4);
-
-    char *jv = lfm3_extract_valid_json("Here is JSON:\n```json\n{\"service\": \"auth\", \"severity\": \"high\"}\n```");
-    assert(jv && strstr(jv, "\"service\"") != NULL);
-    free(jv);
-    assert(lfm3_extract_valid_json("Not valid {json: broken}") == NULL);
-
-    /* Read-only mode blocks bash/write/edit; sys_diag works; path traversal blocked; unclosed <think> rejected */
-    lfm3_agent_cfg_t ro = { .work_dir = "/home/marwhal/katsya/tests/fixtures", .readonly_mode = true };
-    char *ro_b = lfm3_execute_tool(&ro, "bash", "{\"cmd\": \"echo nope\"}");
-    assert(strstr(ro_b, "disabled") != NULL);
-    free(ro_b);
-    char *sd = lfm3_execute_tool(&ro, "sys_diag", "{}");
-    assert(strstr(sd, "mem_total_mb") != NULL);
-    free(sd);
-    char *trav = lfm3_execute_tool(&ro, "read_file", "{\"path\": \"/etc/passwd\"}");
-    assert(strstr(trav, "error") != NULL);
-    free(trav);
-    char *lt = lfm3_execute_tool(&ro, "log_triage", "{\"path\": \"prod_incident.log\"}");
-    assert(strstr(lt, "203.0.113.77") != NULL && strstr(lt, "\"http_5xx\":8") != NULL);
-    free(lt);
-    char *sa = lfm3_execute_tool(&ro, "sec_audit", "{\"path\": \"vuln_app.py\"}");
-    assert(strstr(sa, "CWE-89") != NULL && strstr(sa, "CWE-798") != NULL);
-    free(sa);
-    assert(lfm3_parse_tool_calls("<think><tool_call>{\"name\":\"bash\",\"arguments\":{}}</tool_call>", calls, 4) == 0);
-
-    printf("[PASS] test_tool_parser + self-healing + JSON validator + pre-digest tools + sandbox\n");
 }
 
 static void test_q8_kv_kernels(void) {
@@ -262,128 +209,335 @@ static void test_q8_kv_kernels(void) {
            ref_dot, got_dot, max_err);
 }
 
-static void test_qwen3_arch_and_parity(void) {
-    gguf_file_t g;
-    if (gguf_open(&g, MODEL_QWEN3) != 0) {
-        printf("[SKIP] test_qwen3_arch_and_parity (model not found)\n");
-        return;
+static void test_quant_kernels_synthetic(void) {
+    const int K = 512; /* 2 superblocks of 256, 16 blocks of 32 */
+    float act[512], row0[512], row1[512];
+    for (int i = 0; i < K; i++) act[i] = sinf((float)i * 0.071f) * 0.8f;
+
+    block_q8_K aq8k[2];
+    lfm3_quantize_row_q8_K(act, aq8k, K);
+    block_q8_K acts4[8];
+    for (int t = 0; t < 4; t++) memcpy(acts4 + t * 2, aq8k, sizeof(aq8k));
+
+    /* Synthetic Q4_K blocks */
+    block_q4_K q4k_rows[2][2];
+    for (int r = 0; r < 2; r++) {
+        for (int blk = 0; blk < 2; blk++) {
+            q4k_rows[r][blk].d    = lfm3_fp32_to_fp16(0.03f * (float)(r + 1));
+            q4k_rows[r][blk].dmin = lfm3_fp32_to_fp16(0.015f * (float)(blk + 1));
+            for (int i = 0; i < 12; i++) q4k_rows[r][blk].scales[i] = (uint8_t)((i * 19 + r * 7 + blk * 3) & 0xFF);
+            for (int i = 0; i < 128; i++) q4k_rows[r][blk].qs[i] = (uint8_t)((i * 37 + r * 13 + blk * 5) & 0xFF);
+        }
     }
-    lfm3_model_t m;
-    assert(lfm3_model_load(&m, &g) == 0);
-    assert(m.h.arch == LFM3_ARCH_QWEN3);
-    assert(m.h.n_layer == 28 && m.h.n_embd == 2048 && m.h.n_head == 16 && m.h.n_head_kv_default == 8);
+    lfm3_dequantize_row(GGML_TYPE_Q4_K, q4k_rows[0], row0, K);
+    lfm3_dequantize_row(GGML_TYPE_Q4_K, q4k_rows[1], row1, K);
+    float ref0 = lfm3_vec_dot_f32(K, row0, act);
+    float ref1 = lfm3_vec_dot_f32(K, row1, act);
+    float got0 = lfm3_vec_dot_q4_K_q8_K(K, q4k_rows[0], aq8k);
+    float g20 = 0.0f, g21 = 0.0f, bout[4] = {0};
+    lfm3_vec_dot_q4_K_q8_K_2row(K, q4k_rows[0], q4k_rows[1], aq8k, &g20, &g21);
+    lfm3_vec_dot_q4_K_q8_K_batch(K, q4k_rows[0], acts4, 2, 4, bout);
+    assert(fabsf(got0 - ref0) < fabsf(ref0) * 0.015f + 0.05f);
+    assert(fabsf(g20 - got0) < 1e-5f);
+    assert(fabsf(g21 - ref1) < fabsf(ref1) * 0.015f + 0.05f);
+    for (int t = 0; t < 4; t++) assert(fabsf(bout[t] - got0) < 1e-5f);
 
-    lfm3_tokenizer_t tok;
-    assert(lfm3_tokenizer_init(&tok, &g) == 0);
-
-    const char *p = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    int32_t ids[64];
-    int n = lfm3_tokenize(&tok, p, strlen(p), ids, 64, true);
-    int32_t exp[] = {151644, 872, 198, 3838, 374, 220, 17, 10, 17, 30, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271};
-    assert(n == 19);
-    for (int i = 0; i < n; i++) assert(ids[i] == exp[i]);
-
-    /* Verify FP16 KV vs Q8_0 KV produce identical top-1 greedy token on Qwen3! */
-    lfm3_ctx_t ctx_f16, ctx_q8;
-    assert(lfm3_ctx_init(&ctx_f16, &m, 128, 2, false) == 0);
-    assert(lfm3_ctx_init(&ctx_q8,  &m, 128, 2, true)  == 0);
-    assert(ctx_q8.state_bytes < ctx_f16.state_bytes);
-
-    float *lf16 = lfm3_forward_batch(&ctx_f16, &m, ids, n, true);
-    float *lq8  = lfm3_forward_batch(&ctx_q8,  &m, ids, n, true);
-    int best_f16 = 0, best_q8 = 0;
-    for (int i = 1; i < m.h.n_vocab; i++) {
-        if (lf16[i] > lf16[best_f16]) best_f16 = i;
-        if (lq8[i]  > lq8[best_q8])   best_q8  = i;
+    /* Synthetic Q6_K blocks */
+    block_q6_K q6k_rows[2][2];
+    for (int r = 0; r < 2; r++) {
+        for (int blk = 0; blk < 2; blk++) {
+            q6k_rows[r][blk].d = lfm3_fp32_to_fp16(0.02f * (float)(r + 1));
+            for (int i = 0; i < 16; i++)  q6k_rows[r][blk].scales[i] = (int8_t)((i % 7) - 3 + r);
+            for (int i = 0; i < 128; i++) q6k_rows[r][blk].ql[i] = (uint8_t)((i * 29 + r * 11) & 0xFF);
+            for (int i = 0; i < 64; i++)  q6k_rows[r][blk].qh[i] = (uint8_t)((i * 17 + blk * 9) & 0xFF);
+        }
     }
-    assert(best_f16 == best_q8);
-    size_t plen = 0;
-    const char *piece = lfm3_token_to_bytes(&tok, best_q8, &plen);
-    printf("[PASS] test_qwen3_arch_and_parity (top1=%d '%.*s', f16_state=%.1fMB vs q8_state=%.1fMB)\n",
-           best_q8, (int)plen, piece,
-           (double)ctx_f16.state_bytes / (1024.0 * 1024.0),
-           (double)ctx_q8.state_bytes  / (1024.0 * 1024.0));
+    lfm3_dequantize_row(GGML_TYPE_Q6_K, q6k_rows[0], row0, K);
+    lfm3_dequantize_row(GGML_TYPE_Q6_K, q6k_rows[1], row1, K);
+    ref0 = lfm3_vec_dot_f32(K, row0, act);
+    ref1 = lfm3_vec_dot_f32(K, row1, act);
+    got0 = lfm3_vec_dot_q6_K_q8_K(K, q6k_rows[0], aq8k);
+    lfm3_vec_dot_q6_K_q8_K_2row(K, q6k_rows[0], q6k_rows[1], aq8k, &g20, &g21);
+    lfm3_vec_dot_q6_K_q8_K_batch(K, q6k_rows[0], acts4, 2, 4, bout);
+    assert(fabsf(got0 - ref0) < fabsf(ref0) * 0.015f + 0.05f);
+    assert(fabsf(g20 - got0) < 1e-5f);
+    assert(fabsf(g21 - ref1) < fabsf(ref1) * 0.015f + 0.05f);
+    for (int t = 0; t < 4; t++) assert(fabsf(bout[t] - got0) < 1e-5f);
 
-    lfm3_ctx_free(&ctx_f16);
-    lfm3_ctx_free(&ctx_q8);
-    lfm3_tokenizer_free(&tok);
-    gguf_close(&g);
+    /* Synthetic Q4_0 blocks (incl. 4-token register-tiled batch kernel) */
+    block_q8_0_fast aq80[16], aq80_4[64];
+    lfm3_quantize_row_q8_0(act, aq80, K);
+    for (int t = 0; t < 4; t++) memcpy(aq80_4 + t * 16, aq80, sizeof(aq80));
+    block_q4_0 q40_rows[2][16];
+    for (int r = 0; r < 2; r++) {
+        for (int blk = 0; blk < 16; blk++) {
+            q40_rows[r][blk].d = lfm3_fp32_to_fp16(0.04f * (float)(r + 1));
+            for (int i = 0; i < 16; i++) q40_rows[r][blk].qs[i] = (uint8_t)((i * 23 + blk * 7 + r * 5) & 0xFF);
+        }
+    }
+    lfm3_dequantize_row(GGML_TYPE_Q4_0, q40_rows[0], row0, K);
+    lfm3_dequantize_row(GGML_TYPE_Q4_0, q40_rows[1], row1, K);
+    ref0 = lfm3_vec_dot_f32(K, row0, act);
+    ref1 = lfm3_vec_dot_f32(K, row1, act);
+    got0 = lfm3_vec_dot_q4_0_q8_0(K, q40_rows[0], aq80);
+    lfm3_vec_dot_q4_0_q8_0_2row(K, q40_rows[0], q40_rows[1], aq80, &g20, &g21);
+    lfm3_vec_dot_q4_0_q8_0_batch(K, q40_rows[0], aq80_4, 16, 4, bout);
+    assert(fabsf(got0 - ref0) < fabsf(ref0) * 0.015f + 0.05f);
+    assert(fabsf(g20 - got0) < 1e-4f);
+    assert(fabsf(g21 - ref1) < fabsf(ref1) * 0.015f + 0.05f);
+    for (int t = 0; t < 4; t++) assert(fabsf(bout[t] - got0) < 1e-4f);
+
+    printf("[PASS] test_quant_kernels_synthetic (Q4_K, Q6_K, Q4_0: 1-row, 2-row, 4-tok batch)\n");
 }
 
-static void test_llama32_and_qwen25_parity(void) {
+static void test_gguf_adversarial_malformed(void) {
+    const char *p = "/tmp/katsya_bad_gguf.bin";
     gguf_file_t g;
-    if (gguf_open(&g, MODEL_LLAMA) == 0) {
-        lfm3_model_t m;
-        assert(lfm3_model_load(&m, &g) == 0);
-        assert(m.h.arch == LFM3_ARCH_LLAMA && !m.h.rope_neox);
-        assert(m.h.n_layer == 16 && m.h.n_embd == 2048 && m.h.n_head == 32 && m.h.n_head_kv_default == 8);
-        lfm3_tokenizer_t tok;
-        assert(lfm3_tokenizer_init(&tok, &g) == 0);
-        assert(tok.eot_id == 128009);
-        const char *p = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nIP=203.0.113.77 CWE-798<|eot_id|>";
-        int32_t ids[64];
-        int n = lfm3_tokenize(&tok, p, strlen(p), ids, 64, true);
-        int32_t exp[] = {128000, 128006, 882, 128007, 271, 3378, 28, 9639, 13, 15, 13, 8190, 13, 2813, 51960, 12, 26519, 128009};
-        assert(n == 18);
-        for (int i = 0; i < n; i++) assert(ids[i] == exp[i]);
-        lfm3_tokenizer_free(&tok);
-        gguf_close(&g);
-        printf("[PASS] test_llama32_load_and_tokenizer_parity (18/18 exact match with llama-tokenize!)\n");
-    } else {
-        printf("[SKIP] test_llama32_load_and_tokenizer_parity (model not found)\n");
+
+    /* Case 1: Integer overflow in rd_str (len = UINT64_MAX) */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 0); /* n_tensors */
+        buf_u64(&b, 1); /* n_kv */
+        buf_u64(&b, UINT64_MAX); /* overflow attempt! */
+        write_file_bytes(p, b.buf, b.len);
+        free(b.buf);
+        assert(gguf_open(&g, p) == -1);
     }
 
-    if (gguf_open(&g, MODEL_QWEN2) == 0) {
-        lfm3_model_t m;
-        assert(lfm3_model_load(&m, &g) == 0);
-        assert(m.h.arch == LFM3_ARCH_QWEN2 && m.h.rope_neox);
-        assert(m.h.n_layer == 28 && m.h.n_embd == 1536 && m.h.n_head == 12 && m.h.n_head_kv_default == 2);
-        assert(m.layers[0].bq != NULL && m.layers[0].bk != NULL && m.layers[0].bv != NULL);
-        lfm3_tokenizer_t tok;
-        assert(lfm3_tokenizer_init(&tok, &g) == 0);
-        const char *p = "<|im_start|>user\nIP=203.0.113.77 CWE-798<|im_end|>";
-        int32_t ids[64];
-        int n = lfm3_tokenize(&tok, p, strlen(p), ids, 64, true);
-        int32_t exp[] = {151644, 872, 198, 3298, 28, 17, 15, 18, 13, 15, 13, 16, 16, 18, 13, 22, 22, 50860, 12, 22, 24, 23, 151645};
-        assert(n == 23);
-        for (int i = 0; i < n; i++) assert(ids[i] == exp[i]);
-        lfm3_tokenizer_free(&tok);
-        gguf_close(&g);
-        printf("[PASS] test_qwen25_load_and_tokenizer_parity (23/23 exact match + QKV biases verified!)\n");
-    } else {
-        printf("[SKIP] test_qwen25_load_and_tokenizer_parity (model not found)\n");
+    /* Case 2: Absurd n_kv header count (OOM/DoS guard) */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 0);
+        buf_u64(&b, 0x0000FFFFFFFFFFFFULL);
+        write_file_bytes(p, b.buf, b.len);
+        free(b.buf);
+        assert(gguf_open(&g, p) == -1);
     }
 
-    if (gguf_open(&g, MODEL_SMOL) == 0) {
-        lfm3_model_t m;
-        assert(lfm3_model_load(&m, &g) == 0);
-        assert(m.h.arch == LFM3_ARCH_LLAMA && !m.h.rope_neox);
-        assert(m.h.n_layer == 24 && m.h.n_embd == 2048 && m.h.n_head == 32 && m.h.n_head_kv_default == 32);
-        lfm3_tokenizer_t tok;
-        assert(lfm3_tokenizer_init(&tok, &g) == 0);
-        assert(tok.max_digit_chunk == 1);
-        const char *p = "<|im_start|>user\nIP=203.0.113.77 CWE-798<|im_end|>";
-        int32_t ids[64];
-        int n = lfm3_tokenize(&tok, p, strlen(p), ids, 64, true);
-        int32_t exp[] = {1, 4093, 198, 6188, 45, 34, 32, 35, 30, 32, 30, 33, 33, 35, 30, 39, 39, 340, 23342, 29, 39, 41, 40, 2};
-        assert(n == 24);
-        for (int i = 0; i < n; i++) assert(ids[i] == exp[i]);
-        lfm3_tokenizer_free(&tok);
-        gguf_close(&g);
-        printf("[PASS] test_smollm2_load_and_tokenizer_parity (24/24 exact match incl. smollm \\p{N}!)\n");
-    } else {
-        printf("[SKIP] test_smollm2_load_and_tokenizer_parity (model not found)\n");
+    /* Case 3: Truncated tensor payload (abs_off < file_size, but abs_off + tensor_bytes > file_size) */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 1); /* n_tensors */
+        buf_u64(&b, 0); /* n_kv */
+        buf_str(&b, "bad.weight");
+        buf_u32(&b, 2);
+        buf_u64(&b, 256);
+        buf_u64(&b, 256); /* needs 262,144 bytes */
+        buf_u32(&b, GGML_TYPE_F32);
+        buf_u64(&b, 0);
+        buf_pad(&b, 32);
+        uint8_t tiny[64] = {0}; /* only 64 bytes available -> must be rejected! */
+        buf_put(&b, tiny, sizeof(tiny));
+        write_file_bytes(p, b.buf, b.len);
+        free(b.buf);
+        assert(gguf_open(&g, p) == -1);
     }
+
+    /* Case 4: Deeply nested GGUF array (>16 depth stack-overflow guard) */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 0);
+        buf_u64(&b, 1);
+        buf_str(&b, "nest");
+        buf_u32(&b, GGUF_TYPE_ARRAY);
+        for (int d = 0; d < 24; d++) {
+            buf_u32(&b, GGUF_TYPE_ARRAY);
+            buf_u64(&b, 1);
+        }
+        buf_u32(&b, GGUF_TYPE_UINT32);
+        buf_u64(&b, 1);
+        buf_u32(&b, 42);
+        write_file_bytes(p, b.buf, b.len);
+        free(b.buf);
+        assert(gguf_open(&g, p) == -1);
+    }
+
+    unlink(p);
+    printf("[PASS] test_gguf_adversarial_malformed (overflow, OOM cap, truncated tensor, nested depth)\n");
+}
+
+static void pool_stress_fn(int tid, int n_threads, void *arg) {
+    (void)n_threads;
+    _Atomic int *sum = (_Atomic int *)arg;
+    atomic_fetch_add_explicit(sum, tid + 1, memory_order_relaxed);
+}
+
+static void test_pool_concurrency_stress(void) {
+    /* Force sleep/wake condvar path (spin=0) AND normal spin path */
+    setenv("KATSYA_SPIN_ITERS", "0", 1);
+    lfm3_pool_t *p0 = lfm3_pool_create(4);
+    assert(p0 != NULL && lfm3_pool_num_threads(p0) == 4);
+    _Atomic int sum = 0;
+    for (int i = 0; i < 400; i++) lfm3_pool_run(p0, pool_stress_fn, &sum);
+    assert(atomic_load(&sum) == 400 * (1 + 2 + 3 + 4));
+    lfm3_pool_destroy(p0);
+
+    setenv("KATSYA_SPIN_ITERS", "500", 1);
+    lfm3_pool_t *p1 = lfm3_pool_create(4);
+    assert(p1 != NULL);
+    atomic_store(&sum, 0);
+    for (int i = 0; i < 1000; i++) lfm3_pool_run(p1, pool_stress_fn, &sum);
+    assert(atomic_load(&sum) == 1000 * 10);
+    lfm3_pool_destroy(p1);
+    unsetenv("KATSYA_SPIN_ITERS");
+
+    printf("[PASS] test_pool_concurrency_stress (1400 multi-thread dispatches, sleep+spin)\n");
+}
+
+static int count_tok_cb(const char *bytes, size_t len, void *ud) {
+    (void)bytes;
+    int *total_bytes = (int *)ud;
+    *total_bytes += (int)len;
+    return 0;
+}
+
+static void test_synthetic_gguf_end_to_end(void) {
+    const char *path = "/tmp/katsya_synth_qwen3.gguf";
+    build_synthetic_qwen3_gguf(path);
+
+    assert(katsya_abi_version() == KATSYA_ABI_VERSION);
+    katsya_model_t *km = katsya_model_open(path);
+    assert(km != NULL);
+    assert(strcmp(katsya_model_arch(km), "qwen3") == 0);
+    assert(katsya_model_n_layers(km) == 2);
+    assert(katsya_model_n_embd(km) == 64);
+    assert(katsya_model_vocab_size(km) == 32);
+
+    /* Public tokenize/detokenize roundtrip */
+    int32_t ids[32];
+    int n = katsya_tokenize(km, "<|im_start|>abc<|im_end|>", 25, ids, 32, true);
+    assert(n == 5 && ids[0] == 1 && ids[4] == 2);
+    char *rt = katsya_detokenize(km, ids, n, false);
+    assert(rt && strcmp(rt, "<|im_start|>abc<|im_end|>") == 0);
+    free(rt);
+
+    /* Public generate API with Q8_0 KV cache */
+    katsya_ctx_t *kc = katsya_ctx_create(km, 64, 2, 1);
+    assert(kc != NULL && katsya_ctx_state_bytes(kc) > 0);
+    katsya_gen_params_t gp = katsya_default_params();
+    gp.max_tokens = 6;
+    gp.temperature = 0.0f;
+    gp.raw_prompt = true;
+    int total_bytes = 0;
+    int n_gen = katsya_generate(kc, "abc", &gp, count_tok_cb, &total_bytes);
+    assert(n_gen > 0);
+    katsya_ctx_destroy(kc);
+    katsya_model_close(km);
+
+    /* Direct FP16 vs Q8_0 KV parity check on synthetic model */
+    gguf_file_t g;
+    assert(gguf_open(&g, path) == 0);
+    lfm3_model_t m;
+    assert(lfm3_model_load(&m, &g) == 0);
+    lfm3_ctx_t c16, c8;
+    assert(lfm3_ctx_init(&c16, &m, 64, 2, false) == 0);
+    assert(lfm3_ctx_init(&c8,  &m, 64, 2, true)  == 0);
+    assert(c8.state_bytes < c16.state_bytes);
+    float *l16 = lfm3_forward_batch(&c16, &m, ids, n, true);
+    float *l8  = lfm3_forward_batch(&c8,  &m, ids, n, true);
+    int b16 = 0, b8 = 0;
+    for (int i = 1; i < m.h.n_vocab; i++) {
+        if (l16[i] > l16[b16]) b16 = i;
+        if (l8[i]  > l8[b8])   b8  = i;
+    }
+    assert(b16 == b8);
+    lfm3_ctx_free(&c16);
+    lfm3_ctx_free(&c8);
+    gguf_close(&g);
+    unlink(path);
+
+    printf("[PASS] test_synthetic_gguf_end_to_end (libkatsya C API + Q8_0/FP16 parity)\n");
+}
+
+static void test_tool_parser_and_sandbox(void) {
+    lfm3_tool_call_t calls[4];
+
+    const char *t1 = "Let me check.\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"Makefile\", \"start_line\": 1}}</tool_call>";
+    int n1 = lfm3_parse_tool_calls(t1, calls, 4);
+    assert(n1 == 1 && strcmp(calls[0].name, "read_file") == 0);
+    char p[64] = {0};
+    assert(lfm3_json_get_string(calls[0].arguments_json, "path", p, sizeof(p)) && strcmp(p, "Makefile") == 0);
+    lfm3_tool_calls_free(calls, n1);
+
+    const char *t2 = "<think>Maybe <tool_call>{\"name\":\"bash\"}</tool_call></think>\n"
+                     "<tool_call>\n<function=read_file>\n<parameter=path>\nMakefile\n</parameter>\n"
+                     "<parameter=start_line>\n10\n</parameter>\n</function>\n</tool_call>";
+    int n2 = lfm3_parse_tool_calls(t2, calls, 4);
+    assert(n2 == 1 && strcmp(calls[0].name, "read_file") == 0);
+    int sl = 0;
+    assert(lfm3_json_get_int(calls[0].arguments_json, "start_line", &sl) && sl == 10);
+    lfm3_tool_calls_free(calls, n2);
+
+    const char *j1 = "{\"outer\": \"C:\\\\\", \"nested\": {\"stream\": true}, \"stream\": false, \"u\": \"\\u0041\\u003c\"}";
+    char sbuf[64] = {0};
+    bool bval = true;
+    assert(lfm3_json_get_string(j1, "outer", sbuf, sizeof(sbuf)) && strcmp(sbuf, "C:\\") == 0);
+    assert(lfm3_json_get_bool(j1, "stream", &bval) && bval == false);
+    assert(lfm3_json_get_string(j1, "u", sbuf, sizeof(sbuf)) && strcmp(sbuf, "A<") == 0);
+
+    lfm3_agent_cfg_t acfg = { .work_dir = "/tmp", .safe_mode = false, .bash_timeout_s = 5 };
+    char *bres = lfm3_execute_tool(&acfg, "bash", "{\"command\": \"echo hi && exit 7\"}");
+    int ec = 0;
+    assert(lfm3_json_get_int(bres, "exit_code", &ec) && ec == 7);
+    free(bres);
+
+    const char *t3 = "<tool_call>\n```json\n{\"name\": \"log_triage\", \"arguments\": {\"file_path\": \"app.log\"}}\n```\n";
+    int n3 = lfm3_parse_tool_calls(t3, calls, 4);
+    assert(n3 == 1 && strcmp(calls[0].name, "log_triage") == 0);
+    lfm3_tool_calls_free(calls, n3);
+
+    const char *t4 = "Sure! {\"name\": \"sys_diag\", \"arguments\": {}}";
+    int n4 = lfm3_parse_tool_calls(t4, calls, 4);
+    assert(n4 == 1 && strcmp(calls[0].name, "sys_diag") == 0);
+    lfm3_tool_calls_free(calls, n4);
+
+    char *jv = lfm3_extract_valid_json("Here is JSON:\n```json\n{\"service\": \"auth\", \"severity\": \"high\"}\n```");
+    assert(jv && strstr(jv, "\"service\"") != NULL);
+    free(jv);
+    assert(lfm3_extract_valid_json("Not valid {json: broken}") == NULL);
+
+    /* Relative fixtures dir (portable on any clone!) */
+    const char *fdir = getenv("KATSYA_FIXTURES_DIR");
+    if (!fdir || !fdir[0]) fdir = "tests/fixtures";
+    lfm3_agent_cfg_t ro = { .work_dir = fdir, .readonly_mode = true };
+    char *ro_b = lfm3_execute_tool(&ro, "bash", "{\"cmd\": \"echo nope\"}");
+    assert(strstr(ro_b, "disabled") != NULL);
+    free(ro_b);
+    char *sd = lfm3_execute_tool(&ro, "sys_diag", "{}");
+    assert(strstr(sd, "mem_total_mb") != NULL);
+    free(sd);
+    char *trav = lfm3_execute_tool(&ro, "read_file", "{\"path\": \"/etc/passwd\"}");
+    assert(strstr(trav, "error") != NULL);
+    free(trav);
+    char *lt = lfm3_execute_tool(&ro, "log_triage", "{\"path\": \"prod_incident.log\"}");
+    assert(strstr(lt, "203.0.113.77") != NULL && strstr(lt, "\"http_5xx\":8") != NULL);
+    free(lt);
+    char *sa = lfm3_execute_tool(&ro, "sec_audit", "{\"path\": \"vuln_app.py\"}");
+    assert(strstr(sa, "CWE-89") != NULL && strstr(sa, "CWE-798") != NULL);
+    free(sa);
+    assert(lfm3_parse_tool_calls("<think><tool_call>{\"name\":\"bash\",\"arguments\":{}}</tool_call>", calls, 4) == 0);
+
+    printf("[PASS] test_tool_parser_and_sandbox (zero hardcoded paths)\n");
 }
 
 int main(void) {
+    lfm3_quant_init();
     test_fp16_lut();
     test_q8_kv_kernels();
-    test_quant_kernels_against_real_gguf();
-    test_tokenizer_parity();
-    test_tool_parser();
-    test_qwen3_arch_and_parity();
-    test_llama32_and_qwen25_parity();
-    printf("\nALL UNIT TESTS PASSED!\n");
+    test_quant_kernels_synthetic();
+    test_gguf_adversarial_malformed();
+    test_pool_concurrency_stress();
+    test_synthetic_gguf_end_to_end();
+    test_tool_parser_and_sandbox();
+    printf("\nALL HERMETIC UNIT TESTS PASSED!\n");
     return 0;
 }

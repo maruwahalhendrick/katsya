@@ -14,12 +14,14 @@
 
 We engineered, benchmarked, and iteratively hardened **`katsya` v4.2** — a **`181 KB` zero-dependency pure-C11 multi-architecture inference engine (`LFM3` Tri-Hybrid + `Qwen3` Dense GQA) + tiny-model real-world agentic harness + OpenAI HTTP/SSE server** targeting legacy non-AVX2 CPU hardware.
 
-### Headline Verified Wins vs `llama.cpp b12606`
-1. **79.4× Smaller Binary Footprint:** `181 KB` single ELF (`-lm -lpthread`) vs `14.37 MB` `llama.cpp` core server libraries (`58 MB` full build dir).
-2. **`+35%` to `+49%` Faster `Q4_0` Prompt Prefill (`LFM3-VL-2B`):** Our 4-token register-tiled, zero-`_mm_sign_epi8` `Q4_0 × Q8_0_fast` kernel reaches **`8.84 t/s` (`t=2`)** and **`10.11 t/s` (`t=4`)** vs `llama.cpp`'s `6.55 t/s` (`t=2`) and `6.78 t/s` (`t=4`).
-3. **`+10.8%` Faster `LFM3-1.7B` Prefill & `-66 MB` Lower Peak RSS:** `katsya` (`t=2`) reaches **`14.86 t/s`** (`pp128`) vs `llama.cpp` `13.41 t/s` in thermally equalized back-to-back runs (cool-CPU peak `17.96 t/s` `pp128` / `6.86–7.24 t/s` `tg64`), with **`1,067.4 MB` Peak RSS** vs `llama.cpp` `1,133.3 MB` (`-65.9 MB`).
-4. **Native `Q8_0` KV Cache Cuts `Qwen3-1.7B` State RAM by `46.6%` AND Accelerates Inference:** At `ctx=2048` on `Qwen3-1.7B`, `--kv-q8` (auto-enabled for Qwen3) drops state heap from `225.51 MB → 120.51 MB` (**`-105.0 MB`**), cuts Peak RSS from `1,283.5 MB → 1,178.6 MB`, speeds up `pp128` by **`+21.3%`** (`11.01 → 13.35 t/s`), and speeds up `tg32` by **`+10.4%`** (`4.51 → 4.98 t/s`) — with **100% exact top-1 greedy parity** vs FP16 KV!
-5. **100% Real-World Agentic Pass Rate (`12/12`):** Across all 3 models on 4 real-world tasks (`log_triage`, `sec_audit`, bilingual `--json` extraction, tool restraint) after 3 recursive eval-fix cycles (`50.0% → 66.7% → 100.0%`). See [RECURSIVE_EVAL_REPORT.md](RECURSIVE_EVAL_REPORT.md).
+### Honest Apples-to-Apples Summary vs `llama.cpp b12606` (Wins & Losses)
+1. **Binary Footprint (`katsya` wins):** `151 KB` pure engine ELF (`v4.4`, `181 KB` in `v4.2`, `189 KB` in `v4.3` unified) with `-lm -lpthread` only vs `14.37 MB` `llama.cpp` core server libraries (`58 MB` full build dir).
+2. **`Q4_0` Prompt Prefill on Sandy Bridge (`katsya` wins `+35.0%` to `+49.1%`):** On `LFM3-VL-2B-QAD-Q4_0`, our 4-token register-tiled, zero-`_mm_sign_epi8` `Q4_0 × Q8_0_fast` kernel reaches **`8.84 t/s` (`t=2`)** and **`10.11 t/s` (`t=4`)** vs `llama.cpp`'s `6.55 t/s` (`t=2`) and `6.78 t/s` (`t=4`). Note: this win is specific to `Q4_0` on non-AVX2 Sandy Bridge hardware.
+3. **`Q4_K_M` Standard Quantization (Mixed — `llama.cpp` leads decode & Qwen3):**
+   - On `LFM3-1.7B-Q4_K_M` (`t=2`), `katsya` beats `llama.cpp` on `pp128` (`14.86` vs `13.41 t/s`, `+10.8%`) and lowers Peak RSS by `-65.9 MiB` (`1,067.4` vs `1,133.3 MiB`), while **`llama.cpp` is faster on `tg64`** (`5.58` vs `5.41 t/s`, and at `t=4` leads both `13.72` vs `13.23` and `5.40` vs `5.11`).
+   - On `Qwen3-1.7B-Q4_K_M` (`t=2`, `q8_0` KV vs `q8_0` KV), **`llama.cpp` leads by `+9.1%` on `pp128`** (`13.14` vs `11.95 t/s`) and `+3.0%` on `tg64` (`4.97` vs `4.82 t/s`), while `katsya` saves `23.6 MiB` Peak RSS (`1,119.1` vs `1,142.7 MiB`).
+4. **Native `Q8_0` KV Cache (Internal `q8_0` vs `f16` Gain):** Compared against `katsya`'s own `FP16` KV cache at `ctx=2048` on `Qwen3-1.7B`, auto-enabled `--kv-q8` cuts state heap by **`-46.6%`** (`225.51 MB → 120.51 MB`, `-105.0 MB`), reduces Peak RSS `1,283.5 → 1,178.6 MiB`, and speeds up `pp128` by `+21.3%` (`11.01 → 13.35 t/s`) and `tg32` by `+10.4%` (`4.51 → 4.98 t/s`) with exact top-1 greedy parity. (`llama.cpp` also supports `-ctk q8_0 -ctv q8_0`.)
+5. **100% Real-World Agentic Pass Rate (`12/12`):** Across 3 local `<=2B` models on 4 real-world tasks (`log_triage`, `sec_audit`, bilingual `--json` extraction, tool restraint) after 3 recursive eval-fix cycles (`50.0% → 66.7% → 100.0%`). See [RECURSIVE_EVAL_REPORT.md](RECURSIVE_EVAL_REPORT.md).
 
 ---
 

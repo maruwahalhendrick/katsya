@@ -1,12 +1,12 @@
 # Agentic Harness & OpenAI Server Guide — `katsya`
 
-`katsya` eliminates the need for a separate Node.js/Python runtime or multi-process IPC stack by embedding **both**:
-1. A **Pi-inspired native C11 Agentic Harness** (`katsya agent`), and
-2. A **zero-dependency POSIX HTTP/1.1 OpenAI-compatible API server** (`katsya serve`) with SSE streaming, Bearer auth, and full `pi` / `omp` compatibility.
+`katsya` separates the pure inference runtime (`libkatsya.a` + `katsya` `~151 KB`) from the companion micro-agent (`katsya-agent` `~160 KB`), delivering **both** without Node.js/Python dependencies:
+1. A **Pi-inspired native C11 Agentic Harness** (`katsya-agent`), and
+2. A **zero-dependency POSIX HTTP/1.1 OpenAI-compatible API server** (`katsya serve`) with non-blocking `/health`, opt-in `--cors-origin`, SSE streaming, Bearer auth, and full `pi` / `omp` compatibility.
 
 ---
 
-## 1. Native C11 Agentic Harness (`katsya agent`)
+## 1. Native C11 Agentic Harness (`katsya-agent`)
 
 ### Architecture
 ```
@@ -69,12 +69,12 @@ User Prompt (REPL or --print)
 ### Usage Examples
 ```bash
 # Interactive coding/security learning agent with approval gate (--safe)
-./build/katsya agent -m /home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf \
+./build/katsya-agent agent -m /path/to/model.gguf \
   -t 2 -c 2048 --safe --workdir .
 
 # One-shot autonomous task (--print) with JSONL transcript
-./build/katsya agent -m /home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf \
-  -t 2 -c 2048 --workdir /home/marwhal/katsya --session /tmp/agent.jsonl \
+./build/katsya-agent agent -m /path/to/model.gguf \
+  -t 2 -c 2048 --workdir . --session /tmp/agent.jsonl \
   --print "List the files in the current directory and inspect Makefile."
 ```
 
@@ -85,7 +85,8 @@ User Prompt (REPL or --print)
 If you prefer using external harnesses like **`pi`** or **`omp`**, `katsya serve` exposes an OpenAI-compatible HTTP/1.1 API using raw POSIX sockets (zero libcurl/libuv/httplib dependencies).
 
 ### Supported Endpoints & Capabilities
-- `GET /health` — Lightweight liveness check (`{"status":"ok","engine":"katsya"}`)
+- `GET /health` — Non-blocking liveness check (`{"status":"ok","engine":"katsya","busy":false}`) that responds immediately even while `/v1/chat/completions` holds inference lock
+- `OPTIONS` / CORS — Disabled by default; opt-in via `--cors-origin <origin>`
 - `GET /v1/models` — Model discovery (protected by Bearer auth when `--api-key` is set)
 - `POST /v1/chat/completions`:
   - **Authentication:** Optional `Authorization: Bearer <token>` enforcement
@@ -99,7 +100,7 @@ If you prefer using external harnesses like **`pi`** or **`omp`**, `katsya serve
 1. Start `katsya serve`:
    ```bash
    ./build/katsya serve \
-     -m /home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf \
+     -m /path/to/model.gguf \
      -t 2 -c 2048 --host 127.0.0.1 --port 8081 --api-key sk-katsya-local --model-name lfm3-1.7b
    ```
 2. Add a provider entry in `~/.pi/agent/models.json` under `"providers"`:

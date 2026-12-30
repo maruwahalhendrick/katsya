@@ -96,6 +96,7 @@ static int32_t tok_lookup(const lfm3_tokenizer_t *tok, const char *s, size_t len
 }
 
 static int32_t merge_lookup(const lfm3_tokenizer_t *tok, int32_t a, int32_t b) {
+    if (!tok->merge_ranks || tok->merge_hash_cap == 0) return -1;
     uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
     uint32_t mask = tok->merge_hash_cap - 1;
     uint32_t slot = (uint32_t)hash_u64(key) & mask;

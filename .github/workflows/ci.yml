@@ -1,0 +1,63 @@
+name: Katsya CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: gcc
+            name: x86_64-gcc
+          - os: ubuntu-latest
+            cc: clang
+            name: x86_64-clang
+          - os: ubuntu-24.04-arm
+            cc: gcc
+            name: arm64-gcc
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang (if needed)
+        if: matrix.cc == 'clang'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Portable Release Build & Hermetic Unit Tests
+        run: |
+          make CC=${{ matrix.cc }} all test
+          ./build/katsya --version
+
+      - name: Verify Zero Agent Bloat in Engine Binary
+        run: |
+          if nm build/katsya | grep -qE "(sec_audit|log_triage|tool_bash)"; then
+            echo "ERROR: agent symbols leaked into katsya engine binary"
+            exit 1
+          fi
+
+      - name: Verify make install & pkg-config C API Compile
+        run: |
+          make CC=${{ matrix.cc }} DESTDIR=/tmp/stage PREFIX=/usr/local install
+          cat <<'EOF' > /tmp/check_abi.c
+          #include <katsya.h>
+          #include <assert.h>
+          int main(void) {
+              assert(katsya_abi_version() == KATSYA_ABI_VERSION);
+              return katsya_simd_info() ? 0 : 1;
+          }
+          EOF
+          ${{ matrix.cc }} -std=c11 /tmp/check_abi.c -I/tmp/stage/usr/local/include -L/tmp/stage/usr/local/lib -lkatsya -lm -lpthread -o /tmp/check_abi
+          /tmp/check_abi
+
+      - name: ASan + UBSan Hermetic Suite
+        run: make CC=${{ matrix.cc }} debug
+
+      - name: ThreadSanitizer (TSan) Concurrency Suite
+        run: make CC=${{ matrix.cc }} tsan

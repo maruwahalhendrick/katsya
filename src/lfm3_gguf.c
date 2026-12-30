@@ -42,9 +42,14 @@ typedef struct {
     size_t         pos;
 } reader_t;
 
+#define GGUF_MAX_KV         1048576ULL
+#define GGUF_MAX_TENSORS    1048576ULL
+#define GGUF_MAX_ARRAY_DEPTH 16
+#define GGUF_MAX_ALIGNMENT  (1u << 24)
+
 static bool rd_bytes(reader_t *r, void *dst, size_t n) {
-    if (r->pos + n > r->size) return false;
-    memcpy(dst, r->base + r->pos, n);
+    if (n > r->size - r->pos) return false;
+    if (n > 0) memcpy(dst, r->base + r->pos, n);
     r->pos += n;
     return true;
 }
@@ -55,14 +60,15 @@ static bool rd_u64(reader_t *r, uint64_t *v) { return rd_bytes(r, v, 8); }
 static bool rd_str(reader_t *r, gguf_str_t *s) {
     uint64_t len = 0;
     if (!rd_u64(r, &len)) return false;
-    if (r->pos + len > r->size) return false;
+    if (len > (uint64_t)(r->size - r->pos)) return false;
     s->data = (const char *)(r->base + r->pos);
     s->len  = len;
     r->pos += (size_t)len;
     return true;
 }
 
-static bool skip_val(reader_t *r, gguf_type_t t) {
+static bool skip_val_depth(reader_t *r, gguf_type_t t, int depth) {
+    if (depth > GGUF_MAX_ARRAY_DEPTH) return false;
     if (t == GGUF_TYPE_STRING) {
         gguf_str_t s;
         return rd_str(r, &s);
@@ -73,24 +79,32 @@ static bool skip_val(reader_t *r, gguf_type_t t) {
         if (!rd_u32(r, &et) || !rd_u64(r, &cnt)) return false;
         size_t esz = gguf_scalar_size((gguf_type_t)et);
         if (esz > 0) {
-            if (cnt > (r->size - r->pos) / esz) return false;
+            if (cnt > (uint64_t)((r->size - r->pos) / esz)) return false;
             r->pos += (size_t)(cnt * esz);
             return true;
         }
+        /* Non-scalar array elements consume at least 8 bytes each (string len or nested header) */
+        if (cnt > (uint64_t)((r->size - r->pos) / 8)) return false;
         for (uint64_t i = 0; i < cnt; i++) {
-            if (!skip_val(r, (gguf_type_t)et)) return false;
+            if (!skip_val_depth(r, (gguf_type_t)et, depth + 1)) return false;
         }
         return true;
     }
     size_t sz = gguf_scalar_size(t);
-    if (sz == 0 || r->pos + sz > r->size) return false;
+    if (sz == 0 || sz > r->size - r->pos) return false;
     r->pos += sz;
     return true;
 }
 
+static bool skip_val(reader_t *r, gguf_type_t t) {
+    return skip_val_depth(r, t, 0);
+}
+
 static uint32_t next_pow2(uint64_t v) {
+    if (v > (1ULL << 29)) return 0;
+    uint64_t target = v * 2;
     uint64_t p = 64;
-    while (p < v * 2) p <<= 1;
+    while (p < target) p <<= 1;
     return (uint32_t)p;
 }
 
@@ -146,9 +160,16 @@ int gguf_open(gguf_file_t *g, const char *path) {
         gguf_close(g);
         return -1;
     }
+    if (g->n_kv > GGUF_MAX_KV || g->n_tensors > GGUF_MAX_TENSORS) {
+        fprintf(stderr, "[gguf] Header counts exceed safety limits (n_kv=%llu, n_tensors=%llu)\n",
+                (unsigned long long)g->n_kv, (unsigned long long)g->n_tensors);
+        gguf_close(g);
+        return -1;
+    }
 
-    g->kvs = (gguf_kv_t *)calloc((size_t)g->n_kv, sizeof(gguf_kv_t));
     g->kv_hash_cap = next_pow2(g->n_kv + 1);
+    if (g->kv_hash_cap == 0) { gguf_close(g); return -1; }
+    g->kvs = (gguf_kv_t *)calloc((size_t)(g->n_kv > 0 ? g->n_kv : 1), sizeof(gguf_kv_t));
     g->kv_hash = (int32_t *)malloc(g->kv_hash_cap * sizeof(int32_t));
     if (!g->kvs || !g->kv_hash) { gguf_close(g); return -1; }
     memset(g->kv_hash, -1, g->kv_hash_cap * sizeof(int32_t));
@@ -170,9 +191,10 @@ int gguf_open(gguf_file_t *g, const char *path) {
             kv->val_ptr   = r.base + r.pos;
             size_t esz = gguf_scalar_size(kv->elem_type);
             if (esz > 0) {
-                if (cnt > (r.size - r.pos) / esz) { gguf_close(g); return -1; }
+                if (cnt > (uint64_t)((r.size - r.pos) / esz)) { gguf_close(g); return -1; }
                 r.pos += (size_t)(cnt * esz);
             } else {
+                if (cnt > (uint64_t)((r.size - r.pos) / 8)) { gguf_close(g); return -1; }
                 for (uint64_t j = 0; j < cnt; j++) {
                     if (!skip_val(&r, kv->elem_type)) { gguf_close(g); return -1; }
                 }
@@ -189,12 +211,18 @@ int gguf_open(gguf_file_t *g, const char *path) {
     }
 
     uint32_t align_v = 32;
-    if (gguf_get_u32(g, "general.alignment", &align_v) && align_v >= 1) {
+    if (gguf_get_u32(g, "general.alignment", &align_v)) {
+        if (align_v < 1 || align_v > GGUF_MAX_ALIGNMENT || (align_v & (align_v - 1)) != 0) {
+            fprintf(stderr, "[gguf] Invalid alignment %u\n", align_v);
+            gguf_close(g);
+            return -1;
+        }
         g->alignment = align_v;
     }
 
-    g->tensors = (gguf_tensor_t *)calloc((size_t)g->n_tensors, sizeof(gguf_tensor_t));
     g->tensor_hash_cap = next_pow2(g->n_tensors + 1);
+    if (g->tensor_hash_cap == 0) { gguf_close(g); return -1; }
+    g->tensors = (gguf_tensor_t *)calloc((size_t)(g->n_tensors > 0 ? g->n_tensors : 1), sizeof(gguf_tensor_t));
     g->tensor_hash = (int32_t *)malloc(g->tensor_hash_cap * sizeof(int32_t));
     if (!g->tensors || !g->tensor_hash) { gguf_close(g); return -1; }
     memset(g->tensor_hash, -1, g->tensor_hash_cap * sizeof(int32_t));
@@ -222,20 +250,61 @@ int gguf_open(gguf_file_t *g, const char *path) {
         g->tensor_hash[slot] = (int32_t)i;
     }
 
-    g->data_offset = (r.pos + g->alignment - 1) / g->alignment * g->alignment;
+    size_t align_mask = (size_t)g->alignment - 1;
+    if (r.pos > (size_t)-1 - align_mask) {
+        gguf_close(g);
+        return -1;
+    }
+    g->data_offset = (r.pos + align_mask) & ~align_mask;
     if (g->data_offset > g->file_size) {
         gguf_close(g);
         return -1;
     }
 
     for (uint64_t i = 0; i < g->n_tensors; i++) {
-        uint64_t abs_off = g->data_offset + g->tensors[i].offset;
-        if (abs_off >= g->file_size) {
-            fprintf(stderr, "[gguf] Tensor offset out of bounds\n");
+        gguf_tensor_t *t = &g->tensors[i];
+        if (t->offset > (uint64_t)(g->file_size - g->data_offset)) {
+            fprintf(stderr, "[gguf] Tensor '%.*s' offset out of bounds\n",
+                    (int)t->name.len, t->name.data);
             gguf_close(g);
             return -1;
         }
-        g->tensors[i].data = g->mmap_base + abs_off;
+        uint64_t abs_off = g->data_offset + t->offset;
+        size_t blk = ggml_type_block_size(t->type);
+        if (t->dims[0] == 0 || (blk > 1 && (t->dims[0] % blk) != 0)) {
+            fprintf(stderr, "[gguf] Tensor '%.*s' has invalid dim0=%llu for type %s\n",
+                    (int)t->name.len, t->name.data, (unsigned long long)t->dims[0],
+                    ggml_type_name(t->type));
+            gguf_close(g);
+            return -1;
+        }
+        /* Overflow-safe full tensor byte-size validation against mmap bounds */
+        uint64_t n_rows = 1;
+        for (uint32_t d = 1; d < t->n_dims; d++) {
+            if (t->dims[d] == 0 || n_rows > UINT64_MAX / t->dims[d]) {
+                fprintf(stderr, "[gguf] Tensor '%.*s' dimension overflow\n",
+                        (int)t->name.len, t->name.data);
+                gguf_close(g);
+                return -1;
+            }
+            n_rows *= t->dims[d];
+        }
+        size_t row_bytes = ggml_type_row_bytes(t->type, (size_t)t->dims[0]);
+        if (row_bytes > 0) {
+            if (n_rows > (uint64_t)((g->file_size - abs_off) / row_bytes)) {
+                fprintf(stderr, "[gguf] Truncated tensor '%.*s' (need %llu x %zu bytes, avail %llu)\n",
+                        (int)t->name.len, t->name.data, (unsigned long long)n_rows,
+                        row_bytes, (unsigned long long)(g->file_size - abs_off));
+                gguf_close(g);
+                return -1;
+            }
+        } else if (abs_off >= g->file_size) {
+            fprintf(stderr, "[gguf] Tensor '%.*s' offset at/past EOF\n",
+                    (int)t->name.len, t->name.data);
+            gguf_close(g);
+            return -1;
+        }
+        t->data = g->mmap_base + abs_off;
     }
 
     return 0;
@@ -381,8 +450,9 @@ size_t ggml_type_block_size(ggml_type_t t) {
 
 size_t ggml_type_row_bytes(ggml_type_t t, size_t ne0) {
     switch (t) {
-        case GGML_TYPE_F32:  return ne0 * 4;
-        case GGML_TYPE_F16:  return ne0 * 2;
+        case GGML_TYPE_F32:  return (ne0 <= (size_t)-1 / 4) ? ne0 * 4 : 0;
+        case GGML_TYPE_F16:  return (ne0 <= (size_t)-1 / 2) ? ne0 * 2 : 0;
+        case GGML_TYPE_BF16: return (ne0 <= (size_t)-1 / 2) ? ne0 * 2 : 0;
         case GGML_TYPE_Q4_0: return (ne0 / QK4_0) * sizeof(block_q4_0);
         case GGML_TYPE_Q8_0: return (ne0 / QK8_0) * sizeof(block_q8_0);
         case GGML_TYPE_Q4_K: return (ne0 / QK_K)  * sizeof(block_q4_K);

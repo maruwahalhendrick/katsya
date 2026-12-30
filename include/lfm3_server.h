@@ -12,8 +12,9 @@ extern "C" {
 typedef struct {
     const char *host;
     int         port;
-    const char *api_key;    /* Optional Bearer token; NULL/empty = no auth */
-    const char *model_name; /* Reported in /v1/models and responses */
+    const char *api_key;     /* Optional Bearer token; NULL/empty = no auth */
+    const char *model_name;  /* Reported in /v1/models and responses */
+    const char *cors_origin; /* Optional CORS origin; NULL = omit Access-Control-Allow-Origin */
     bool        default_thinking;
 } lfm3_server_cfg_t;
 

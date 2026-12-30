@@ -82,12 +82,14 @@ ggml_fp16_t lfm3_fp32_to_fp16(float f) {
 }
 
 const char *lfm3_simd_info(void) {
-#if defined(__AVX2__)
-    return "AVX2 + SSSE3/SSE4.1 + FP16-LUT";
-#elif defined(LFM3_HAVE_AVX) && defined(LFM3_HAVE_SSE41)
-    return "AVX1 (256-bit float) + SSSE3/SSE4.1 (128-bit int8 MAC, branchless K-unpack) + FP16-LUT [Sandy Bridge v2]";
+#if defined(LFM3_HAVE_AVX) && defined(LFM3_HAVE_SSE41)
+    return "AVX1 (256-bit float) + SSSE3/SSE4.1 (128-bit int8 MAC, branchless K-unpack) + FP16-LUT";
+#elif defined(LFM3_HAVE_SSE41)
+    return "SSE4.1/SSSE3 (128-bit int8 MAC, branchless K-unpack) + FP16-LUT [x86-64-v2 portable]";
 #elif defined(LFM3_HAVE_SSSE3)
-    return "SSSE3 + FP16-LUT";
+    return "SSSE3 (128-bit int8 MAC) + FP16-LUT";
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    return "Portable Scalar C11 + FP16-LUT (ARM64 fallback)";
 #else
     return "Portable Scalar C11 + FP16-LUT";
 #endif

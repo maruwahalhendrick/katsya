@@ -19,8 +19,10 @@ os.environ["CACTUS_TELEMETRY"] = "0"
 import cactus
 from pydantic import BaseModel, Field
 
-WEIGHTS = "/home/marwhal/models/cactus-needle3/needle3.cact"
-FIXTURES = "/home/marwhal/katsya/tests/fixtures"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODEL_DIR = os.environ.get("KATSYA_MODEL_DIR", os.path.expanduser("~/models"))
+WEIGHTS = os.path.join(MODEL_DIR, "cactus-needle3/needle3.cact")
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 
 # Exact C pre-digest outputs produced by katsya's log_triage and sec_audit on our fixtures
 LOG_DIGEST = (
@@ -248,7 +250,7 @@ def main():
             "t2_sec": round(dt_p2, 2), "t2_routed": s2_routed, "t2_conf": s2_1.get("confidence"), "t2_out": s2_out, "t2_err": s2_err,
         }
 
-    out_path = "/home/marwhal/katsya/tests/bench_needle3_results.json"
+    out_path = os.path.join(ROOT, "tests", "bench_needle3_results.json")
     with open(out_path, "w") as f:
         json.dump(report, f, indent=2, default=str)
     print(f"\nSaved full report to {out_path} | Final RSS={rss_mb()}MB")

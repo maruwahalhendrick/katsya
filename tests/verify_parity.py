@@ -19,14 +19,16 @@ import tempfile
 import time
 import urllib.request
 
-KATSYA_BIN = "/home/marwhal/katsya/build/katsya"
-LLAMA_BENCH = "/home/marwhal/.local/opt/llama.cpp/llama-bench"
-LLAMA_TOK = "/home/marwhal/.local/opt/llama.cpp/llama-tokenize"
-LLAMA_DIR = "/home/marwhal/.local/opt/llama.cpp"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KATSYA_BIN = os.environ.get("KATSYA_BIN", os.path.join(ROOT, "build", "katsya"))
+LLAMA_DIR = os.environ.get("LLAMA_CPP_DIR", os.path.expanduser("~/.local/opt/llama.cpp"))
+LLAMA_BENCH = os.path.join(LLAMA_DIR, "llama-bench")
+LLAMA_TOK = os.path.join(LLAMA_DIR, "llama-tokenize")
+MODEL_DIR = os.environ.get("KATSYA_MODEL_DIR", os.path.expanduser("~/models"))
 
 MODELS = [
-    ("LFM3-1.7B-pi-tek-v2 (Q4_K_M)", "/home/marwhal/models/lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf"),
-    ("LFM3-VL-2B-QAD (Q4_0)", "/home/marwhal/models/lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf"),
+    ("LFM3-1.7B-pi-tek-v2 (Q4_K_M)", os.path.join(MODEL_DIR, "lfm3-1.7b-pi-tek/LFM3-1.7B-pi-tek-v2-Q4_K_M.gguf")),
+    ("LFM3-VL-2B-QAD (Q4_0)", os.path.join(MODEL_DIR, "lfm3-vl-2b/LFM3-VL-2B-QAD-Q4_0.gguf")),
 ]
 
 
@@ -219,7 +221,7 @@ def main():
     report["server_test"] = test_http_server(MODELS[0][1])
     print("Server test:", report["server_test"])
 
-    out_json = "/home/marwhal/katsya/benchmarks_latest.json"
+    out_json = os.path.join(ROOT, "benchmarks_latest.json")
     with open(out_json, "w") as f:
         json.dump(report, f, indent=2)
     print(f"Saved results to {out_json}")
