@@ -1,5 +1,6 @@
 #include "katsya.h"
 #include "lfm3_gguf.h"
+#include "lfm3_lora.h"
 #include "lfm3_quant.h"
 #include "lfm3_tokenizer.h"
 #include "lfm3_model.h"
@@ -51,6 +52,9 @@ static void print_usage(void) {
         "  --kv-q8               Use Q8_0 quantized KV cache (auto-ON for dense GQA)\n"
         "  --kv-f16              Force FP16 KV cache\n"
         "  --raw                 Do not wrap prompt in chat template (for `run`)\n"
+        "  --lora <path>         Attach a standard GGUF LoRA adapter at runtime\n"
+        "  --lora-scale <float>  LoRA adapter multiplier (default: 1.0)\n"
+        "  --lora-dir <dir>      Enable sandboxed POST /v1/lora hot-swap in `serve`\n"
         "  --cors-origin <orig>  Enable CORS header for given origin (default: disabled)\n",
         KATSYA_VERSION_STRING, lfm3_simd_info());
 }
@@ -89,15 +93,27 @@ static int cmd_inspect(const char *model_path) {
     return 0;
 }
 
-static int cmd_bench(const char *model_path, int n_threads, int ctx_len, int pp_len, int tg_len, int kv_q8_mode) {
+static int cmd_bench(const char *model_path, const char *lora_path, float lora_scale,
+                     int n_threads, int ctx_len, int pp_len, int tg_len, int kv_q8_mode) {
     double t_load0 = now_sec();
     gguf_file_t g;
     if (gguf_open(&g, model_path) != 0) return 1;
     lfm3_model_t m;
     if (lfm3_model_load(&m, &g) != 0) { gguf_close(&g); return 1; }
+    lfm3_lora_t lora;
+    bool has_lora = false;
+    if (lora_path) {
+        if (lfm3_lora_load(&lora, lora_path, &m, lora_scale) != 0) { gguf_close(&g); return 1; }
+        has_lora = true;
+    }
     bool use_q8 = (kv_q8_mode == 1) || (kv_q8_mode == -1 && m.h.arch != LFM3_ARCH_LFM3);
     lfm3_ctx_t ctx;
-    if (lfm3_ctx_init(&ctx, &m, ctx_len, n_threads, use_q8) != 0) { gguf_close(&g); return 1; }
+    if (lfm3_ctx_init(&ctx, &m, ctx_len, n_threads, use_q8) != 0) {
+        if (has_lora) lfm3_lora_free(&lora);
+        gguf_close(&g);
+        return 1;
+    }
+    if (has_lora) lfm3_ctx_set_lora(&ctx, &m, &lora);
     double load_ms = (now_sec() - t_load0) * 1000.0;
 
     int32_t *prompt = (int32_t *)malloc((size_t)pp_len * sizeof(int32_t));
@@ -131,6 +147,7 @@ static int cmd_bench(const char *model_path, int n_threads, int ctx_len, int pp_
 
     free(prompt);
     lfm3_ctx_free(&ctx);
+    if (has_lora) lfm3_lora_free(&lora);
     gguf_close(&g);
     return 0;
 }
@@ -142,14 +159,23 @@ static int stdout_cb(const char *bytes, size_t len, void *user_data) {
     return 0;
 }
 
-static int cmd_run(const char *model_path, int n_threads, int ctx_len, const char *prompt,
+static int cmd_run(const char *model_path, const char *lora_path, float lora_scale,
+                   int n_threads, int ctx_len, const char *prompt,
                    int max_tokens, float temp, int top_k, float top_p, float repeat_pen,
                    uint64_t seed, bool raw, bool enable_thinking, int kv_q8_mode) {
     double t0 = now_sec();
     katsya_model_t *km = katsya_model_open(model_path);
     if (!km) return 1;
+    katsya_lora_t *kl = NULL;
+    if (lora_path) {
+        kl = katsya_lora_open(km, lora_path, lora_scale);
+        if (!kl) { katsya_model_close(km); return 1; }
+        fprintf(stderr, "[katsya] LoRA attached: %s (pairs=%d, max_rank=%d, scale=%.2f)\n",
+                lora_path, katsya_lora_matched_pairs(kl), katsya_lora_max_rank(kl), lora_scale);
+    }
     katsya_ctx_t *kc = katsya_ctx_create(km, ctx_len, n_threads, kv_q8_mode);
-    if (!kc) { katsya_model_close(km); return 1; }
+    if (!kc) { katsya_lora_close(kl); katsya_model_close(km); return 1; }
+    if (kl) katsya_ctx_set_lora(kc, kl);
     double load_ms = (now_sec() - t0) * 1000.0;
 
     katsya_gen_params_t gp = katsya_default_params();
@@ -171,6 +197,7 @@ static int cmd_run(const char *model_path, int n_threads, int ctx_len, const cha
             (double)katsya_ctx_state_bytes(kc) / (1024.0 * 1024.0), get_peak_rss_mb());
 
     katsya_ctx_destroy(kc);
+    katsya_lora_close(kl);
     katsya_model_close(km);
     return n_gen >= 0 ? 0 : 1;
 }
@@ -198,6 +225,8 @@ int main(int argc, char **argv) {
     }
 
     const char *model_path  = NULL;
+    const char *lora_path   = NULL;
+    const char *lora_dir    = NULL;
     const char *prompt      = NULL;
     const char *host        = "127.0.0.1";
     const char *api_key     = NULL;
@@ -213,6 +242,7 @@ int main(int argc, char **argv) {
     float temp       = 0.1f;
     float top_p      = 0.95f;
     float repeat_pen = 1.1f;
+    float lora_scale = 1.0f;
     uint64_t seed    = 42;
     bool  raw        = false;
     bool  enable_thinking = false;
@@ -220,6 +250,9 @@ int main(int argc, char **argv) {
 
     for (int i = 2; i < argc; i++) {
         if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) model_path = argv[++i];
+        else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
+        else if (strcmp(argv[i], "--lora-scale") == 0 && i + 1 < argc) lora_scale = strtof(argv[++i], NULL);
+        else if (strcmp(argv[i], "--lora-dir") == 0 && i + 1 < argc) lora_dir = argv[++i];
         else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0) && i + 1 < argc) {
             if (strcmp(cmd, "bench") == 0) pp_len = atoi(argv[++i]);
             else prompt = argv[++i];
@@ -251,10 +284,10 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "inspect") == 0) return cmd_inspect(model_path);
-    if (strcmp(cmd, "bench") == 0)   return cmd_bench(model_path, n_threads, ctx_len, pp_len, tg_len, kv_q8_mode);
+    if (strcmp(cmd, "bench") == 0)   return cmd_bench(model_path, lora_path, lora_scale, n_threads, ctx_len, pp_len, tg_len, kv_q8_mode);
     if (strcmp(cmd, "run") == 0) {
         if (!prompt) { fprintf(stderr, "Error: -p <prompt> is required for 'run'.\n"); return 1; }
-        return cmd_run(model_path, n_threads, ctx_len, prompt, max_tokens, temp, top_k, top_p,
+        return cmd_run(model_path, lora_path, lora_scale, n_threads, ctx_len, prompt, max_tokens, temp, top_k, top_p,
                        repeat_pen, seed, raw, enable_thinking, kv_q8_mode);
     }
     if (strcmp(cmd, "serve") == 0) {
@@ -264,21 +297,35 @@ int main(int argc, char **argv) {
         if (lfm3_model_load(&m, &g) != 0) { gguf_close(&g); return 1; }
         lfm3_tokenizer_t tok;
         if (lfm3_tokenizer_init(&tok, &g) != 0) { gguf_close(&g); return 1; }
+        lfm3_lora_t init_lora;
+        bool has_lora = false;
+        if (lora_path) {
+            if (lfm3_lora_load(&init_lora, lora_path, &m, lora_scale) != 0) {
+                lfm3_tokenizer_free(&tok); gguf_close(&g); return 1;
+            }
+            has_lora = true;
+            fprintf(stderr, "[katsya] Initial LoRA loaded: %s (pairs=%d, max_rank=%d, scale=%.2f)\n",
+                    lora_path, init_lora.n_tensors_matched, init_lora.max_rank, lora_scale);
+        }
         bool use_q8 = (kv_q8_mode == 1) || (kv_q8_mode == -1 && m.h.arch != LFM3_ARCH_LFM3);
         lfm3_ctx_t ctx;
         if (lfm3_ctx_init(&ctx, &m, ctx_len, n_threads, use_q8) != 0) {
+            if (has_lora) lfm3_lora_free(&init_lora);
             lfm3_tokenizer_free(&tok); gguf_close(&g); return 1;
         }
+        if (has_lora) lfm3_ctx_set_lora(&ctx, &m, &init_lora);
         lfm3_server_cfg_t scfg = {
             .host             = host,
             .port             = port,
             .api_key          = api_key,
             .model_name       = model_name,
             .cors_origin      = cors_origin,
+            .lora_dir         = lora_dir,
             .default_thinking = enable_thinking,
         };
         int rc = lfm3_server_run(&ctx, &m, &tok, &scfg);
         lfm3_ctx_free(&ctx);
+        if (has_lora) lfm3_lora_free(&init_lora);
         lfm3_tokenizer_free(&tok);
         gguf_close(&g);
         return rc;

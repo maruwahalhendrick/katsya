@@ -1,6 +1,6 @@
 # `katsya` — Embeddable Pure-C11 Zero-Dependency Tiny-LLM (`<=2B`) Runtime
 
-`katsya` (`v4.4`) is an embeddable, zero-dependency **C11 multi-architecture GGUF inference library (`libkatsya.a` + `include/katsya.h`)**, standalone inference CLI & OpenAI HTTP/SSE server (**`katsya`**, `~151 KB` ELF, `-lm -lpthread` only), and separate companion micro-agent (**`katsya-agent`**) engineered for **legacy / constrained CPU hardware** (e.g., 2011 Intel Sandy Bridge laptops with **no AVX2/FMA/F16C** and **4–8 GiB RAM**).
+`katsya` (`v4.5`) is an embeddable, zero-dependency **C11 multi-architecture GGUF inference library (`libkatsya.a` + `include/katsya.h`) with runtime GGUF LoRA adapter support**, standalone inference CLI & OpenAI HTTP/SSE server (**`katsya`**, `~171 KB` ELF, `-lm -lpthread` only), and separate companion micro-agent (**`katsya-agent`**) engineered for **legacy / constrained CPU hardware** (e.g., 2011 Intel Sandy Bridge laptops with **no AVX2/FMA/F16C** and **4–8 GiB RAM**).
 
 ---
 
@@ -10,7 +10,7 @@
 
 | Metric (`ThinkPad E430`, `i5-2520M`, `ctx=1024`, `t=2`) | `katsya` | `llama.cpp b12606` | Honest Verdict |
 | :--- | :---: | :---: | :--- |
-| **Engine Binary Footprint** | **`151 KB`** (`katsya` pure engine) / **`189 KB`** (v4.3 unified) | `14.37 MB` core server libs | **`katsya` wins (~95x smaller)** |
+| **Engine Binary Footprint** | **`171 KB`** (`katsya` v4.5 w/ LoRA) / **`151 KB`** (v4.4 base) | `14.37 MB` core server libs | **`katsya` wins (~84x smaller)** |
 | **External Dependencies** | **`libc` + `libm` + `libpthread` only** | CMake + shared `libggml`/`libllama` | **`katsya` wins (zero deps)** |
 | **LFM3-VL-2B `Q4_0` Prefill (`pp128`)** | **`8.84 t/s`** (`t=2`), **`10.11 t/s`** (`t=4`) | `6.55 t/s` (`t=2`), `6.78 t/s` (`t=4`) | **`katsya` wins (+35.0% to +49.1%)** |
 | **LFM3-1.7B `Q4_K_M` (`pp128` / `tg64`)** | **`14.86`** / `5.41 t/s` | `13.41` / **`5.58 t/s`** | **Mixed:** `katsya` +10.8% prefill, `llama.cpp` +3.1% decode |
@@ -21,17 +21,18 @@
 
 ---
 
-## Clean Unix Architecture (`v4.4`)
+## Clean Unix Architecture (`v4.5`)
 
 - **Core Library (`build/libkatsya.a` + `include/katsya.h` + `katsya.pc`):**
   - Opaque C11 ABI (`KATSYA_ABI_VERSION 1`) with **zero agent or HTTP code linked in**.
   - **4 GGUF Architectures:** `lfm3` Tri-Hybrid (`ShortConv L=7` + `SWA W=256` + Global Partial-RoPE), `qwen3` Dense GQA + QK-Norm, `qwen2` Dense GQA + Q/K/V biases, and `llama` (`Llama-3.2` / `SmolLM2`).
+  - **Runtime GGUF LoRA Adapters (`--lora` / `katsya_lora_open` / `katsya_ctx_set_lora`):** Standard `llama.cpp`-compatible GGUF LoRA (`convert_lora_to_gguf.py`, `F32`/`F16`/`BF16`, all attention + ShortConv + pre-SiLU FFN + embedding/output projections), zero-copy `mmap`, instant `<1 ms` hot-swap across professions without reloading the ~1 GB base model.
   - **Memory-Safe & Concurrency-Hardened:** Overflow-safe GGUF bounds checks (full tensor payload validation + header caps), Dekker `memory_order_seq_cst` thread-pool wake/sleep protocol (verified under **TSan** + **ASan/UBSan**), and `tokenizer.ggml.pre` multi-digit parity (`\p{N}{1,3}` vs `\p{N}`).
-- **Engine CLI & Server (`build/katsya`, `~151 KB`):**
-  - Subcommands: `inspect`, `run`, `bench`, `serve`.
-  - Non-blocking `/health` & `/v1/models` during active inference, opt-in `--cors-origin` (disabled by default), Bearer auth, chunked transfer, and OpenAI SSE streaming.
+- **Engine CLI & Server (`build/katsya`, `~171 KB`):**
+  - Subcommands: `inspect`, `run`, `bench`, `serve` (all supporting `--lora <adapter.gguf> --lora-scale <f>`).
+  - Non-blocking `/health` & `/v1/models` during active inference, opt-in `--cors-origin` (disabled by default), sandboxed `POST /v1/lora` runtime hot-swap (opt-in via `--lora-dir <dir>` with `realpath()` containment), Bearer auth, chunked transfer, and OpenAI SSE streaming.
 - **Companion Micro-Agent (`build/katsya-agent`):**
-  - Separated from the core engine; provides `chat` and `agent` (`--preset triage|sec-audit|code-fix|extract|general`, `--readonly`, `--safe`, `--json`, deterministic C pre-digest tools `log_triage`, `sec_audit`, `sys_diag`, and `realpath()` workdir containment).
+  - Separated from the core engine; provides `chat` and `agent` (`--preset triage|sec-audit|code-fix|extract|general`, `--lora`, `--readonly`, `--safe`, `--json`, deterministic C pre-digest tools `log_triage`, `sec_audit`, `sys_diag`, and `realpath()` workdir containment).
 
 ---
 
@@ -58,12 +59,18 @@ make PREFIX=/usr/local DESTDIR=/tmp/stage install
 KATSYA_MODEL_DIR=/path/to/models make test-models
 ```
 
-### 3. Run Inference, Benchmark, or OpenAI-Compatible Server
+### 3. Run Inference, Runtime LoRA Swap, Benchmark, or OpenAI Server
 ```bash
-./build/katsya inspect -m /path/to/model.gguf
-./build/katsya run     -m /path/to/model.gguf -t 2 -p "Explain TCP port 443 in one sentence."
-./build/katsya bench   -m /path/to/model.gguf -t 2 -c 2048 --kv-q8
-./build/katsya serve   -m /path/to/model.gguf -t 2 -c 2048 --host 127.0.0.1 --port 8081 --api-key sk-local
+./build/katsya inspect -m /path/to/base.gguf
+./build/katsya run     -m /path/to/base.gguf --lora /path/to/adapter.gguf --lora-scale 1.0 -t 2 -p "Explain TCP port 443."
+./build/katsya bench   -m /path/to/base.gguf -t 2 -c 2048 --kv-q8
+
+# OpenAI server with sandboxed runtime LoRA hot-swap (--lora-dir)
+./build/katsya serve   -m /path/to/base.gguf -t 2 -c 2048 --host 127.0.0.1 --port 8081 \
+  --api-key sk-local --lora-dir ./adapters
+# Hot-swap profession adapter without reloading the 1 GB base model:
+curl -X POST http://127.0.0.1:8081/v1/lora -H "Authorization: Bearer sk-local" \
+  -d '{"path":"accountant-lora.gguf","scale":1.0}'
 ```
 
 ### 4. Companion Tiny-Model Agent Workflows (`katsya-agent`)
@@ -97,10 +104,13 @@ static int on_tok(const char *s, size_t n, void *ud) {
 
 int main(void) {
     katsya_model_t *m = katsya_model_open("model.gguf");
+    katsya_lora_t  *l = katsya_lora_open(m, "adapter.gguf", 1.0f); /* optional */
     katsya_ctx_t   *c = katsya_ctx_create(m, 1024, 2, -1);
+    katsya_ctx_set_lora(c, l); /* hot-swap or pass NULL to return to base model */
     katsya_gen_params_t p = katsya_default_params();
     katsya_generate(c, "Hello from libkatsya!", &p, on_tok, NULL);
     katsya_ctx_destroy(c);
+    katsya_lora_close(l);
     katsya_model_close(m);
     return 0;
 }

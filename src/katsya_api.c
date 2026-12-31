@@ -1,5 +1,6 @@
 #include "katsya.h"
 #include "lfm3_gguf.h"
+#include "lfm3_lora.h"
 #include "lfm3_model.h"
 #include "lfm3_quant.h"
 #include "lfm3_sampler.h"
@@ -19,6 +20,10 @@ struct katsya_model {
 struct katsya_ctx {
     const katsya_model_t *owner;
     lfm3_ctx_t            inner;
+};
+
+struct katsya_lora {
+    lfm3_lora_t inner;
 };
 
 int katsya_abi_version(void) {
@@ -119,6 +124,36 @@ void katsya_ctx_reset(katsya_ctx_t *ctx) {
 
 size_t katsya_ctx_state_bytes(const katsya_ctx_t *ctx) {
     return ctx ? ctx->inner.state_bytes : 0;
+}
+
+katsya_lora_t *katsya_lora_open(const katsya_model_t *model, const char *lora_gguf_path, float scale) {
+    if (!model || !lora_gguf_path) return NULL;
+    katsya_lora_t *kl = (katsya_lora_t *)calloc(1, sizeof(katsya_lora_t));
+    if (!kl) return NULL;
+    if (lfm3_lora_load(&kl->inner, lora_gguf_path, &model->model, scale) != 0) {
+        free(kl);
+        return NULL;
+    }
+    return kl;
+}
+
+void katsya_lora_close(katsya_lora_t *lora) {
+    if (!lora) return;
+    lfm3_lora_free(&lora->inner);
+    free(lora);
+}
+
+int katsya_lora_matched_pairs(const katsya_lora_t *lora) {
+    return lora ? lora->inner.n_tensors_matched : 0;
+}
+
+int katsya_lora_max_rank(const katsya_lora_t *lora) {
+    return lora ? lora->inner.max_rank : 0;
+}
+
+void katsya_ctx_set_lora(katsya_ctx_t *ctx, const katsya_lora_t *lora) {
+    if (!ctx || !ctx->owner) return;
+    lfm3_ctx_set_lora(&ctx->inner, &ctx->owner->model, lora ? &lora->inner : NULL);
 }
 
 int katsya_tokenize(const katsya_model_t *model, const char *text, size_t text_len,

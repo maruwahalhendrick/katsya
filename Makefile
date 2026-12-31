@@ -27,6 +27,7 @@ CORE_SRCS := src/lfm3_gguf.c \
              src/lfm3_quant.c \
              src/lfm3_pool.c \
              src/lfm3_tokenizer.c \
+             src/lfm3_lora.c \
              src/lfm3_model.c \
              src/lfm3_sampler.c \
              src/katsya_api.c
@@ -67,7 +68,7 @@ $(AGENT_BIN): $(AGMAIN_OBJ) $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) | build
 	@ls -lh $@
 
 $(PC_FILE): | build
-	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: libkatsya\nDescription: Pure-C11 zero-dependency tiny-LLM inference engine\nVersion: 4.4.0\nLibs: -L$${libdir} -lkatsya -lm -lpthread\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
+	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: libkatsya\nDescription: Pure-C11 zero-dependency tiny-LLM inference engine with runtime GGUF LoRA\nVersion: 4.5.0\nLibs: -L$${libdir} -lkatsya -lm -lpthread\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
 
 $(TEST_BIN): tests/test_unit.c $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) | build
 	$(CC) $(CFLAGS) tests/test_unit.c $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) -o $@ $(LDFLAGS)
@@ -89,7 +90,7 @@ debug: clean $(TEST_BIN) $(TARGET) $(AGENT_BIN)
 tsan: CFLAGS := $(BASE_CFLAGS) -O1 -g $(ARCH_FLAGS) -fsanitize=thread
 tsan: LDFLAGS := -lm -lpthread -fsanitize=thread
 tsan: clean $(TEST_BIN)
-	./$(TEST_BIN)
+	setarch $$(uname -m) -R ./$(TEST_BIN)
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin" \

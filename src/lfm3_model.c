@@ -1,4 +1,5 @@
 #include "lfm3_model.h"
+#include "lfm3_lora.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -461,6 +462,14 @@ void lfm3_ctx_reset(lfm3_ctx_t *ctx, const lfm3_model_t *m) {
     ctx->token_history_len = 0;
 }
 
+void lfm3_ctx_set_lora(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_lora_t *lora) {
+    if (!ctx) return;
+    if (ctx->lora != lora) {
+        ctx->lora = lora;
+        if (m) lfm3_ctx_reset(ctx, m);
+    }
+}
+
 int lfm3_ctx_prepare_prefix(lfm3_ctx_t *ctx, const lfm3_model_t *m,
                             const int32_t *tokens, int n_tokens) {
     if (ctx->pos > 0 && ctx->pos < n_tokens && ctx->token_history_len == ctx->pos) {
@@ -703,15 +712,21 @@ static void qkvg_worker(int tid, int n_threads, void *arg) {
     }
 }
 
-/* Fused FFN Gate + Up + SiLU in ONE parallel dispatch */
+/* Fused FFN Gate + Up + SiLU in ONE parallel dispatch (with exact pre-SiLU LoRA support) */
 typedef struct {
-    const lfm3_weight_t   *w_gate;
-    const lfm3_weight_t   *w_up;
-    const float           *act_f32;
-    const block_q8_K      *act_q8k;
-    const block_q8_0_fast *act_q80;
-    float                 *out;
-    int                    B;
+    const lfm3_weight_t    *w_gate;
+    const lfm3_weight_t    *w_up;
+    const float            *act_f32;
+    const block_q8_K       *act_q8k;
+    const block_q8_0_fast  *act_q80;
+    float                  *out;
+    int                     B;
+    const lfm3_lora_pair_t *lg;
+    const lfm3_lora_pair_t *lu;
+    const float            *hg;
+    const float            *hu;
+    float                   sg;
+    float                   su;
 } ffn_fused_job_t;
 
 static void ffn_fused_worker(int tid, int n_threads, void *arg) {
@@ -739,6 +754,8 @@ static void ffn_fused_worker(int tid, int n_threads, void *arg) {
                 float gv, uv;
                 lfm3_vec_dot_q4_K_q8_K_2row(ne0, bg + (size_t)r * rbg, bu + (size_t)r * rbu,
                                             j->act_q8k, &gv, &uv);
+                if (j->lg) gv += lfm3_lora_dot_b_row(j->lg, r, j->hg, j->sg);
+                if (j->lu) uv += lfm3_lora_dot_b_row(j->lu, r, j->hu, j->su);
                 j->out[r] = silu_f32(gv) * uv;
             }
         } else if (wg->type == GGML_TYPE_Q4_0 && wu->type == GGML_TYPE_Q4_0) {
@@ -746,12 +763,16 @@ static void ffn_fused_worker(int tid, int n_threads, void *arg) {
                 float gv, uv;
                 lfm3_vec_dot_q4_0_q8_0_2row(ne0, bg + (size_t)r * rbg, bu + (size_t)r * rbu,
                                             j->act_q80, &gv, &uv);
+                if (j->lg) gv += lfm3_lora_dot_b_row(j->lg, r, j->hg, j->sg);
+                if (j->lu) uv += lfm3_lora_dot_b_row(j->lu, r, j->hu, j->su);
                 j->out[r] = silu_f32(gv) * uv;
             }
         } else {
             for (int r = r0; r < r1; r++) {
                 float gv = dot_row_generic(wg, bg + (size_t)r * rbg, j->act_f32, j->act_q8k, j->act_q80);
                 float uv = dot_row_generic(wu, bu + (size_t)r * rbu, j->act_f32, j->act_q8k, j->act_q80);
+                if (j->lg) gv += lfm3_lora_dot_b_row(j->lg, r, j->hg, j->sg);
+                if (j->lu) uv += lfm3_lora_dot_b_row(j->lu, r, j->hu, j->su);
                 j->out[r] = silu_f32(gv) * uv;
             }
         }
@@ -761,7 +782,11 @@ static void ffn_fused_worker(int tid, int n_threads, void *arg) {
             dot_row_batch_generic(wg, bg + (size_t)r * rbg, j->act_f32, j->act_q8k, j->act_q80, B, tg);
             dot_row_batch_generic(wu, bu + (size_t)r * rbu, j->act_f32, j->act_q8k, j->act_q80, B, tu);
             for (int b = 0; b < B; b++) {
-                j->out[b * ne1 + r] = silu_f32(tg[b]) * tu[b];
+                float gv = tg[b];
+                float uv = tu[b];
+                if (j->lg) gv += lfm3_lora_dot_b_row(j->lg, r, j->hg + (size_t)b * (size_t)j->lg->rank, j->sg);
+                if (j->lu) uv += lfm3_lora_dot_b_row(j->lu, r, j->hu + (size_t)b * (size_t)j->lu->rank, j->su);
+                j->out[b * ne1 + r] = silu_f32(gv) * uv;
             }
         }
     }
@@ -885,6 +910,9 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
         return NULL;
     }
 
+    const lfm3_lora_t *lora = ctx->lora;
+    const float lscale = lora ? lora->user_scale : 0.0f;
+
     const uint8_t *emb_base = (const uint8_t *)m->tok_embd.data;
     for (int b = 0; b < B; b++) {
         int32_t tok = tokens[b];
@@ -892,10 +920,14 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
         ctx->token_history[start_pos + b] = tok;
         lfm3_dequantize_row(m->tok_embd.type, emb_base + (size_t)tok * m->tok_embd.row_bytes,
                             ctx->x + b * n_embd, n_embd);
+        if (lora && lora->tok_embd.a_data) {
+            lfm3_lora_apply_embd(&lora->tok_embd, tok, ctx->x + b * n_embd, lscale);
+        }
     }
 
     for (int il = 0; il < h->n_layer; il++) {
         const lfm3_layer_t *L = &m->layers[il];
+        const lfm3_lora_layer_t *ll = lora ? &lora->layers[il] : NULL;
 
         for (int b = 0; b < B; b++) {
             rms_norm(ctx->xb + b * n_embd, ctx->x + b * n_embd, L->attn_norm, n_embd, h->rms_eps);
@@ -906,6 +938,9 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             bool q80 = (L->sc_in_proj.type == GGML_TYPE_Q4_0);
             quantize_activations(ctx, ctx->xb, n_embd, B, q8k, q80);
             run_matmul(ctx, &L->sc_in_proj, ctx->xb, ctx->bcx, B);
+            if (ll && ll->sc_in_proj.a_data) {
+                lfm3_lora_apply(&ll->sc_in_proj, ctx->xb, ctx->bcx, B, lscale);
+            }
 
             float *state = ctx->conv_state[il];
             const float *cw = L->sc_conv;
@@ -949,6 +984,9 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             q80 = (L->sc_out_proj.type == GGML_TYPE_Q4_0);
             quantize_activations(ctx, ctx->xb2, n_embd, B, q8k, q80);
             run_matmul(ctx, &L->sc_out_proj, ctx->xb2, ctx->xb, B);
+            if (ll && ll->sc_out_proj.a_data) {
+                lfm3_lora_apply(&ll->sc_out_proj, ctx->xb2, ctx->xb, B, lscale);
+            }
         } else {
             int n_kv   = h->n_head_kv[il];
             int kv_dim = n_kv * hd;
@@ -964,6 +1002,12 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             qkvg_job_t qj = { &L->wq, &L->wk, &L->wv, has_gate ? &L->wgate : NULL, ctx->xb, ctx->act_q8_K, ctx->act_q8_0,
                               ctx->q, ctx->k, ctx->v, ctx->gate, B };
             lfm3_pool_run(ctx->pool, qkvg_worker, &qj);
+            if (ll) {
+                if (ll->wq.a_data) lfm3_lora_apply(&ll->wq, ctx->xb, ctx->q, B, lscale);
+                if (ll->wk.a_data) lfm3_lora_apply(&ll->wk, ctx->xb, ctx->k, B, lscale);
+                if (ll->wv.a_data) lfm3_lora_apply(&ll->wv, ctx->xb, ctx->v, B, lscale);
+                if (has_gate && ll->wgate.a_data) lfm3_lora_apply(&ll->wgate, ctx->xb, ctx->gate, B, lscale);
+            }
 
             const float *inv_freq = L->is_swa ? ctx->rope_inv_swa : ctx->rope_inv_full;
             int kv_cap = ctx->kv_cap[il];
@@ -1017,6 +1061,9 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             bool wo_q80 = (L->wo.type == GGML_TYPE_Q4_0);
             quantize_activations(ctx, ctx->xb2, q_dim, B, wo_q8k, wo_q80);
             run_matmul(ctx, &L->wo, ctx->xb2, ctx->xb, B);
+            if (ll && ll->wo.a_data) {
+                lfm3_lora_apply(&ll->wo, ctx->xb2, ctx->xb, B, lscale);
+            }
         }
 
         /* Fused Sandwich Post-Attention RMSNorm + Residual Add */
@@ -1039,13 +1086,36 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
         bool fg_q8k = weight_uses_q8_K(L->ffn_gate.type) || weight_uses_q8_K(L->ffn_up.type);
         bool fg_q80 = (L->ffn_gate.type == GGML_TYPE_Q4_0) || (L->ffn_up.type == GGML_TYPE_Q4_0);
         quantize_activations(ctx, ctx->xb, n_embd, ffn_B, fg_q8k, fg_q80);
-        ffn_fused_job_t fj = { &L->ffn_gate, &L->ffn_up, ctx->xb, ctx->act_q8_K, ctx->act_q8_0, ctx->hb, ffn_B };
+
+        float hg_buf[LFM3_MAX_BATCH * LFM3_LORA_MAX_RANK];
+        float hu_buf[LFM3_MAX_BATCH * LFM3_LORA_MAX_RANK];
+        const lfm3_lora_pair_t *lg = (ll && ll->ffn_gate.a_data && lscale != 0.0f) ? &ll->ffn_gate : NULL;
+        const lfm3_lora_pair_t *lu = (ll && ll->ffn_up.a_data   && lscale != 0.0f) ? &ll->ffn_up   : NULL;
+        if (lg) {
+            for (int b = 0; b < ffn_B; b++) {
+                lfm3_lora_project_a(lg, ctx->xb + b * n_embd, hg_buf + (size_t)b * (size_t)lg->rank);
+            }
+        }
+        if (lu) {
+            for (int b = 0; b < ffn_B; b++) {
+                lfm3_lora_project_a(lu, ctx->xb + b * n_embd, hu_buf + (size_t)b * (size_t)lu->rank);
+            }
+        }
+        ffn_fused_job_t fj = {
+            &L->ffn_gate, &L->ffn_up, ctx->xb, ctx->act_q8_K, ctx->act_q8_0, ctx->hb, ffn_B,
+            lg, lu, lg ? hg_buf : NULL, lu ? hu_buf : NULL,
+            lg ? (lscale * lg->alpha_scale) : 0.0f,
+            lu ? (lscale * lu->alpha_scale) : 0.0f
+        };
         lfm3_pool_run(ctx->pool, ffn_fused_worker, &fj);
 
         bool fd_q8k = weight_uses_q8_K(L->ffn_down.type);
         bool fd_q80 = (L->ffn_down.type == GGML_TYPE_Q4_0);
         quantize_activations(ctx, ctx->hb, n_ff, ffn_B, fd_q8k, fd_q80);
         run_matmul(ctx, &L->ffn_down, ctx->hb, ctx->xb, ffn_B);
+        if (ll && ll->ffn_down.a_data) {
+            lfm3_lora_apply(&ll->ffn_down, ctx->hb, ctx->xb, ffn_B, lscale);
+        }
 
         /* Fused Sandwich Post-FFN RMSNorm + Residual Add */
         for (int b = 0; b < ffn_B; b++) {
@@ -1064,6 +1134,9 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
     bool out_q80 = (m->output_weight.type == GGML_TYPE_Q4_0);
     quantize_activations(ctx, ctx->xb, n_embd, 1, out_q8k, out_q80);
     run_matmul(ctx, &m->output_weight, ctx->xb, ctx->logits, 1);
+    if (lora && lora->output_weight.a_data) {
+        lfm3_lora_apply(&lora->output_weight, ctx->xb, ctx->logits, 1, lscale);
+    }
 
     return ctx->logits;
 }

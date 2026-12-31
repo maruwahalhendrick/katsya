@@ -94,11 +94,14 @@ typedef struct {
     lfm3_layer_t   layers[LFM3_MAX_LAYERS];
 } lfm3_model_t;
 
+typedef struct lfm3_lora lfm3_lora_t;
+
 typedef struct {
     int            max_ctx;
     int            pos; /* Current sequence position (number of tokens processed) */
     int            n_threads;
     lfm3_pool_t   *pool;
+    const lfm3_lora_t *lora; /* Optional runtime LoRA adapter (hot-swappable, NULL = base model) */
 
     /* Per-layer caches */
     /* ShortConv state: [l_cache-1][n_embd] per conv layer (stored per channel [n_embd][d_conv]) */
@@ -143,6 +146,7 @@ int  lfm3_model_load(lfm3_model_t *m, const gguf_file_t *g);
 int  lfm3_ctx_init(lfm3_ctx_t *ctx, const lfm3_model_t *m, int max_ctx, int n_threads, bool kv_q8);
 void lfm3_ctx_free(lfm3_ctx_t *ctx);
 void lfm3_ctx_reset(lfm3_ctx_t *ctx, const lfm3_model_t *m);
+void lfm3_ctx_set_lora(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_lora_t *lora);
 
 /* Model-aware ChatML / Llama-3 formatting helpers */
 const char *lfm3_arch_name(lfm3_arch_t arch);

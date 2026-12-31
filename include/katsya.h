@@ -11,13 +11,14 @@ extern "C" {
 
 #define KATSYA_ABI_VERSION    1
 #define KATSYA_VERSION_MAJOR  4
-#define KATSYA_VERSION_MINOR  4
+#define KATSYA_VERSION_MINOR  5
 #define KATSYA_VERSION_PATCH  0
-#define KATSYA_VERSION_STRING "4.4.0"
+#define KATSYA_VERSION_STRING "4.5.0"
 
 /* Opaque ABI handles — internal layouts may change without breaking binary compatibility */
 typedef struct katsya_model katsya_model_t;
 typedef struct katsya_ctx   katsya_ctx_t;
+typedef struct katsya_lora  katsya_lora_t;
 
 typedef struct {
     int      max_tokens;
@@ -59,6 +60,14 @@ katsya_ctx_t *katsya_ctx_create(const katsya_model_t *model, int ctx_len, int n_
 void          katsya_ctx_destroy(katsya_ctx_t *ctx);
 void          katsya_ctx_reset(katsya_ctx_t *ctx);
 size_t        katsya_ctx_state_bytes(const katsya_ctx_t *ctx);
+
+/* Load/close a standard llama.cpp-compatible GGUF LoRA adapter and hot-swap on any context.
+ * Pass lora = NULL to detach and return to base model weights. */
+katsya_lora_t *katsya_lora_open(const katsya_model_t *model, const char *lora_gguf_path, float scale);
+void           katsya_lora_close(katsya_lora_t *lora);
+int            katsya_lora_matched_pairs(const katsya_lora_t *lora);
+int            katsya_lora_max_rank(const katsya_lora_t *lora);
+void           katsya_ctx_set_lora(katsya_ctx_t *ctx, const katsya_lora_t *lora);
 
 /* Tokenize / detokenize helpers */
 int   katsya_tokenize(const katsya_model_t *model, const char *text, size_t text_len,

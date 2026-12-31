@@ -8,18 +8,18 @@
   "station": "harness",
   "date": "2026-12-31",
   "title": {
-    "en": "katsya: 151 KB Embeddable Pure-C11 Tiny-LLM Runtime & Agent Suite",
-    "id": "katsya: Runtime Tiny-LLM Pure-C11 Embeddable 151 KB & Suite Agen"
+    "en": "katsya: 171 KB Embeddable Pure-C11 Tiny-LLM Runtime with Hot-Swap LoRA",
+    "id": "katsya: Runtime Tiny-LLM Pure-C11 Embeddable 171 KB dengan LoRA Hot-Swap"
   },
   "subtitle": {
-    "en": "Zero-dependency 4-architecture libkatsya.a + katsya CLI/SSE server and companion katsya-agent for constrained non-AVX2 CPUs",
-    "id": "libkatsya.a + CLI/server SSE katsya 4-arsitektur tanpa dependensi serta pendamping katsya-agent untuk CPU terbatas non-AVX2"
+    "en": "Zero-dependency 4-architecture libkatsya.a + katsya CLI/SSE server with runtime GGUF LoRA and companion katsya-agent",
+    "id": "libkatsya.a + CLI/server SSE katsya 4-arsitektur tanpa dependensi dengan GGUF LoRA runtime serta pendamping katsya-agent"
   },
   "summary": {
-    "en": "Embeddable C11 multi-architecture GGUF inference library (libkatsya.a, opaque ABI v1) and 151 KB engine binary (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2) separated from its companion katsya-agent harness. Beats llama.cpp b12606 by +35.0% to +49.1% on Q4_0 prefill on non-AVX2 Sandy Bridge while transparently trailing llama.cpp on Q4_K_M decode (-3.0%) and Qwen3 Q4_K_M prefill (-9.1%); verified with ASan, UBSan, TSan, and 12/12 real-world edge ops evaluations.",
-    "id": "Library inferensi GGUF multi-arsitektur C11 embeddable (libkatsya.a, opaque ABI v1) dan binary engine 151 KB (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2) yang dipisahkan bersih dari harness pendamping katsya-agent. Mengungguli llama.cpp b12606 sebesar +35,0% hingga +49,1% pada prefill Q4_0 di Sandy Bridge non-AVX2 sambil mencatat secara transparan kekalahan pada decode Q4_K_M (-3,0%) dan prefill Qwen3 Q4_K_M (-9,1%); terverifikasi ASan, UBSan, TSan, serta 12/12 evaluasi ops edge dunia nyata."
+    "en": "Embeddable C11 multi-architecture GGUF inference library (libkatsya.a, opaque ABI v1) and 171 KB engine binary (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2) supporting standard llama.cpp GGUF LoRA hot-swap (F32/F16/BF16) without reloading the base model. Beats llama.cpp b12606 by +35.0% to +49.1% on Q4_0 prefill on non-AVX2 Sandy Bridge while transparently trailing on Q4_K_M decode (-3.0%) and Qwen3 Q4_K_M prefill (-9.1%); verified with ASan, UBSan, TSan, and 12/12 real-world edge ops evaluations.",
+    "id": "Library inferensi GGUF multi-arsitektur C11 embeddable (libkatsya.a, opaque ABI v1) dan binary engine 171 KB (LFM3, Qwen3, Qwen2.5, Llama-3.2/SmolLM2) dengan dukungan GGUF LoRA hot-swap standar llama.cpp (F32/F16/BF16) tanpa memuat ulang model dasar. Mengungguli llama.cpp b12606 sebesar +35,0% hingga +49,1% pada prefill Q4_0 di Sandy Bridge non-AVX2 sambil mencatat secara transparan kekalahan pada decode Q4_K_M (-3,0%) dan prefill Qwen3 Q4_K_M (-9,1%); terverifikasi ASan, UBSan, TSan, serta 12/12 evaluasi ops edge dunia nyata."
   },
-  "headlineStat": "151 KB pure-C11 engine | ASan+UBSan+TSan clean",
+  "headlineStat": "171 KB C11 engine + GGUF LoRA | TSan+ASan clean",
   "hardwareTarget": "ThinkPad E430 (i5-2520M Sandy Bridge, non-AVX2/FMA/F16C, 5.6 GiB RAM)",
   "installCmd": "make all test",
   "tags": [
@@ -38,10 +38,10 @@
         "en": "Engine binary footprint",
         "id": "Ukuran binary engine"
       },
-      "value": "151 KB",
+      "value": "171 KB",
       "note": {
-        "en": "v4.4 pure engine ELF (-lm -lpthread); companion katsya-agent 160 KB",
-        "id": "ELF engine murni v4.4 (-lm -lpthread); pendamping katsya-agent 160 KB"
+        "en": "v4.5 pure engine w/ GGUF LoRA (-lm -lpthread); v4.4 base 151 KB",
+        "id": "ELF engine murni v4.5 + GGUF LoRA (-lm -lpthread); v4.4 151 KB"
       }
     },
     {
@@ -432,6 +432,19 @@
   ],
   "notes": [
     {
+      "id": "katsya-v45-lora",
+      "date": "2026-12-31",
+      "tag": "release",
+      "title": {
+        "en": "v4.5 runtime GGUF LoRA hot-swap with exact merged-weight mathematical parity",
+        "id": "v4.5 runtime GGUF LoRA hot-swap dengan paritas matematis eksak terhadap bobot merged"
+      },
+      "body": {
+        "en": "Added zero-copy mmap llama.cpp-compatible GGUF LoRA support (F32/F16/BF16) across attention, ShortConv, pre-SiLU fused FFN, embedding, and output projections via --lora/--lora-scale, libkatsya C API (katsya_lora_open/katsya_ctx_set_lora), and sandboxed POST /v1/lora hot-swap (--lora-dir). Verified exact parity vs merged FP32 weights across batched prefill and single-token decode under ASan, UBSan, and TSan.",
+        "id": "Menambahkan dukungan GGUF LoRA zero-copy mmap kompatibel llama.cpp (F32/F16/BF16) untuk seluruh proyeksi attention, ShortConv, FFN terfusi pra-SiLU, embedding, dan output melalui --lora/--lora-scale, C API libkatsya (katsya_lora_open/katsya_ctx_set_lora), serta hot-swap POST /v1/lora terisolasi (--lora-dir). Terverifikasi paritas eksak terhadap bobot FP32 ter-merge pada prefill batch dan decode tunggal di bawah ASan, UBSan, dan TSan."
+      }
+    },
+    {
       "id": "katsya-v44-hardening",
       "date": "2026-12-31",
       "tag": "release",
@@ -486,15 +499,15 @@
   ],
   "telemetry": {
     "thinkpadLines": [
-      "> ENGINE  : 151 KB ELF + libkatsya.a (MIT)",
+      "> ENGINE  : 171 KB ELF + libkatsya.a (MIT)",
       "> ARCHS   : LFM3, Qwen3, Qwen2.5, Llama",
+      "> LORA    : Runtime GGUF hot-swap F32/F16/BF16",
       "> SAFETY  : ASan + UBSan + TSan clean",
-      "> PREFILL : +49.1% Q4_0 vs llama.cpp (4T)",
       "> EVAL    : 12/12 (100%) 3-model edge suite"
     ],
     "crtWaveform": {
-      "label": "KATSYA 151 KB C11",
-      "stat": "LIBKATSYA | TSAN+ASAN OK",
+      "label": "KATSYA 171 KB LORA",
+      "stat": "HOT-SWAP GGUF | TSAN OK",
       "shape": "square"
     }
   },

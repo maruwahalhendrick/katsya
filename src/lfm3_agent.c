@@ -588,7 +588,7 @@ static char *tool_log_triage(const lfm3_agent_cfg_t *cfg, const char *args) {
     int top_k = n_ips < 2 ? n_ips : 2;
     for (int i = 0; i < top_k; i++) {
         char buf[80];
-        snprintf(buf, sizeof(buf), "%s{\"ip\":\"%s\",\"hits\":%d}", i > 0 ? "," : "", ips[i].ip, ips[i].count);
+        snprintf(buf, sizeof(buf), "%s{\"ip\":\"%.31s\",\"hits\":%d}", i > 0 ? "," : "", ips[i].ip, ips[i].count);
         sb_append(&out, buf);
     }
     sb_append(&out, "],\"samples\":[");

@@ -1,5 +1,6 @@
 #include "katsya.h"
 #include "lfm3_gguf.h"
+#include "lfm3_lora.h"
 #include "lfm3_quant.h"
 #include "lfm3_pool.h"
 #include "lfm3_tokenizer.h"
@@ -458,6 +459,277 @@ static void test_synthetic_gguf_end_to_end(void) {
     printf("[PASS] test_synthetic_gguf_end_to_end (libkatsya C API + Q8_0/FP16 parity)\n");
 }
 
+static uint16_t f32_to_bf16(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return (uint16_t)(bits >> 16);
+}
+
+/* Mathematical parity proof: on-the-fly (W_base + eff * B * A) MUST match
+ * explicitly merged W_merged across attention + pre-SiLU FFN (F32, F16, BF16),
+ * single-token & batched forward, scale=0 identity, hot-swap, and malformed rejection! */
+static void test_lora_mathematical_parity_and_hotswap(void) {
+    const char *base_path   = "/tmp/katsya_lora_base.gguf";
+    const char *lora_path   = "/tmp/katsya_lora_adapter.gguf";
+    const char *merged_path = "/tmp/katsya_lora_merged.gguf";
+    const char *bad_path    = "/tmp/katsya_lora_bad.gguf";
+
+    build_synthetic_qwen3_gguf(base_path);
+
+    const uint32_t N_EMBD = 64, N_FF = 128, N_HEAD = 2, N_KV = 1, HD = 32;
+    const uint32_t Q_DIM  = N_HEAD * HD;
+    const uint32_t KV_DIM = N_KV * HD;
+    const uint32_t RANK   = 4;
+    const float    ALPHA  = 8.0f;  /* alpha / rank = 2.0 */
+    const float    SCALE  = 0.5f;  /* eff = 0.5 * 2.0 = 1.0 */
+    const float    EFF    = SCALE * (ALPHA / (float)RANK);
+
+    /* Target 7 projections on layer 0 covering Q, K, V, O, FFN Gate, Up, Down
+     * with mixed F32, F16, and BF16 tensor storage types! */
+    typedef struct {
+        const char *base_name;
+        uint32_t    in_dim;
+        uint32_t    out_dim;
+        ggml_type_t dtype;
+        float      *A; /* [RANK, in_dim] */
+        float      *B; /* [out_dim, RANK] */
+    } lspec_t;
+
+    lspec_t targets[7] = {
+        { "blk.0.attn_q.weight",      N_EMBD, Q_DIM,  GGML_TYPE_F32,  NULL, NULL },
+        { "blk.0.attn_k.weight",      N_EMBD, KV_DIM, GGML_TYPE_F16,  NULL, NULL },
+        { "blk.0.attn_v.weight",      N_EMBD, KV_DIM, GGML_TYPE_BF16, NULL, NULL },
+        { "blk.0.attn_output.weight", Q_DIM,  N_EMBD, GGML_TYPE_F32,  NULL, NULL },
+        { "blk.0.ffn_gate.weight",    N_EMBD, N_FF,   GGML_TYPE_F32,  NULL, NULL },
+        { "blk.0.ffn_up.weight",      N_EMBD, N_FF,   GGML_TYPE_F16,  NULL, NULL },
+        { "blk.0.ffn_down.weight",    N_FF,   N_EMBD, GGML_TYPE_F32,  NULL, NULL },
+    };
+
+    for (int t = 0; t < 7; t++) {
+        size_t na = (size_t)RANK * targets[t].in_dim;
+        size_t nb = (size_t)targets[t].out_dim * RANK;
+        targets[t].A = (float *)malloc(na * sizeof(float));
+        targets[t].B = (float *)malloc(nb * sizeof(float));
+        assert(targets[t].A && targets[t].B);
+        for (size_t i = 0; i < na; i++) {
+            float v = sinf((float)(t * 17 + i) * 0.21f) * 0.12f;
+            if (targets[t].dtype == GGML_TYPE_F16) v = lfm3_fp16_to_fp32(lfm3_fp32_to_fp16(v));
+            else if (targets[t].dtype == GGML_TYPE_BF16) {
+                uint32_t bits = (uint32_t)f32_to_bf16(v) << 16;
+                memcpy(&v, &bits, 4);
+            }
+            targets[t].A[i] = v;
+        }
+        for (size_t i = 0; i < nb; i++) {
+            float v = cosf((float)(t * 23 + i) * 0.19f) * 0.12f;
+            if (targets[t].dtype == GGML_TYPE_F16) v = lfm3_fp16_to_fp32(lfm3_fp32_to_fp16(v));
+            else if (targets[t].dtype == GGML_TYPE_BF16) {
+                uint32_t bits = (uint32_t)f32_to_bf16(v) << 16;
+                memcpy(&v, &bits, 4);
+            }
+            targets[t].B[i] = v;
+        }
+    }
+
+    /* Write standard llama.cpp-compatible GGUF LoRA adapter */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 14); /* 7 pairs = 14 tensors */
+        buf_u64(&b, 4);  /* 4 metadata keys */
+        buf_kv_str(&b, "general.type", "adapter");
+        buf_kv_str(&b, "adapter.type", "lora");
+        buf_kv_str(&b, "general.architecture", "qwen3");
+        buf_kv_f32(&b, "adapter.lora.alpha", ALPHA);
+
+        size_t offs[14], sizes[14], cur_off = 0;
+        for (int t = 0; t < 7; t++) {
+            size_t esz = (targets[t].dtype == GGML_TYPE_F32) ? 4 : 2;
+            char na[128], nb[128];
+            snprintf(na, sizeof(na), "%s.lora_a", targets[t].base_name);
+            snprintf(nb, sizeof(nb), "%s.lora_b", targets[t].base_name);
+
+            sizes[2 * t]     = (size_t)targets[t].in_dim * RANK * esz;
+            offs[2 * t]      = cur_off;
+            cur_off          = (cur_off + sizes[2 * t] + 31) & ~(size_t)31;
+
+            sizes[2 * t + 1] = (size_t)RANK * targets[t].out_dim * esz;
+            offs[2 * t + 1]  = cur_off;
+            cur_off          = (cur_off + sizes[2 * t + 1] + 31) & ~(size_t)31;
+
+            buf_str(&b, na); buf_u32(&b, 2); buf_u64(&b, targets[t].in_dim); buf_u64(&b, RANK);
+            buf_u32(&b, (uint32_t)targets[t].dtype); buf_u64(&b, offs[2 * t]);
+
+            buf_str(&b, nb); buf_u32(&b, 2); buf_u64(&b, RANK); buf_u64(&b, targets[t].out_dim);
+            buf_u32(&b, (uint32_t)targets[t].dtype); buf_u64(&b, offs[2 * t + 1]);
+        }
+
+        buf_pad(&b, 32);
+        uint8_t *payload = (uint8_t *)calloc(1, cur_off);
+        assert(payload != NULL);
+        for (int t = 0; t < 7; t++) {
+            size_t na = (size_t)RANK * targets[t].in_dim;
+            size_t nb = (size_t)targets[t].out_dim * RANK;
+            if (targets[t].dtype == GGML_TYPE_F32) {
+                memcpy(payload + offs[2 * t],     targets[t].A, na * 4);
+                memcpy(payload + offs[2 * t + 1], targets[t].B, nb * 4);
+            } else if (targets[t].dtype == GGML_TYPE_F16) {
+                ggml_fp16_t *pa = (ggml_fp16_t *)(payload + offs[2 * t]);
+                ggml_fp16_t *pb = (ggml_fp16_t *)(payload + offs[2 * t + 1]);
+                for (size_t i = 0; i < na; i++) pa[i] = lfm3_fp32_to_fp16(targets[t].A[i]);
+                for (size_t i = 0; i < nb; i++) pb[i] = lfm3_fp32_to_fp16(targets[t].B[i]);
+            } else {
+                uint16_t *pa = (uint16_t *)(payload + offs[2 * t]);
+                uint16_t *pb = (uint16_t *)(payload + offs[2 * t + 1]);
+                for (size_t i = 0; i < na; i++) pa[i] = f32_to_bf16(targets[t].A[i]);
+                for (size_t i = 0; i < nb; i++) pb[i] = f32_to_bf16(targets[t].B[i]);
+            }
+        }
+        buf_put(&b, payload, cur_off);
+        free(payload);
+        write_file_bytes(lora_path, b.buf, b.len);
+        free(b.buf);
+    }
+
+    /* Create merged_path by copying base_path and merging W += EFF * B * A directly in FP32 */
+    {
+        FILE *fin = fopen(base_path, "rb");
+        assert(fin != NULL);
+        fseek(fin, 0, SEEK_END);
+        long fsz = ftell(fin);
+        fseek(fin, 0, SEEK_SET);
+        uint8_t *copy = (uint8_t *)malloc((size_t)fsz);
+        assert(copy && fread(copy, 1, (size_t)fsz, fin) == (size_t)fsz);
+        fclose(fin);
+
+        gguf_file_t gb;
+        assert(gguf_open(&gb, base_path) == 0);
+        for (int t = 0; t < 7; t++) {
+            const gguf_tensor_t *wt = gguf_find_tensor(&gb, targets[t].base_name);
+            assert(wt != NULL);
+            size_t file_off = (size_t)((const uint8_t *)wt->data - gb.mmap_base);
+            float *dst = (float *)(copy + file_off);
+            for (uint32_t o = 0; o < targets[t].out_dim; o++) {
+                for (uint32_t i = 0; i < targets[t].in_dim; i++) {
+                    float delta = 0.0f;
+                    for (uint32_t r = 0; r < RANK; r++) {
+                        delta += targets[t].B[o * RANK + r] * targets[t].A[r * targets[t].in_dim + i];
+                    }
+                    dst[o * targets[t].in_dim + i] += EFF * delta;
+                }
+            }
+        }
+        gguf_close(&gb);
+        write_file_bytes(merged_path, copy, (size_t)fsz);
+        free(copy);
+    }
+
+    for (int t = 0; t < 7; t++) { free(targets[t].A); free(targets[t].B); }
+
+    /* Compare on-the-fly LoRA vs explicitly merged model on batched prefill (5 tokens) + 1 decode step! */
+    gguf_file_t g_base, g_merged;
+    assert(gguf_open(&g_base, base_path) == 0);
+    assert(gguf_open(&g_merged, merged_path) == 0);
+    lfm3_model_t m_base, m_merged;
+    assert(lfm3_model_load(&m_base, &g_base) == 0);
+    assert(lfm3_model_load(&m_merged, &g_merged) == 0);
+
+    lfm3_lora_t lora, lora_zero;
+    assert(lfm3_lora_load(&lora, lora_path, &m_base, SCALE) == 0);
+    assert(lora.n_tensors_matched == 7 && lora.max_rank == (int)RANK);
+    assert(lfm3_lora_load(&lora_zero, lora_path, &m_base, 0.0f) == 0);
+
+    lfm3_ctx_t c_base, c_lora, c_merged;
+    assert(lfm3_ctx_init(&c_base,   &m_base,   64, 2, false) == 0);
+    assert(lfm3_ctx_init(&c_lora,   &m_base,   64, 2, false) == 0);
+    assert(lfm3_ctx_init(&c_merged, &m_merged, 64, 2, false) == 0);
+
+    int32_t seq[5] = { 1, 6, 7, 8, 2 };
+    float *lb = lfm3_forward_batch(&c_base, &m_base, seq, 5, true);
+    float base_logits[32];
+    memcpy(base_logits, lb, sizeof(base_logits));
+
+    lfm3_ctx_set_lora(&c_lora, &m_base, &lora);
+    float *ll = lfm3_forward_batch(&c_lora,   &m_base,   seq, 5, true);
+    float *lm = lfm3_forward_batch(&c_merged, &m_merged, seq, 5, true);
+
+    float max_diff_merged = 0.0f, max_diff_base = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float dm = fabsf(ll[i] - lm[i]);
+        float db = fabsf(ll[i] - base_logits[i]);
+        if (dm > max_diff_merged) max_diff_merged = dm;
+        if (db > max_diff_base)   max_diff_base   = db;
+    }
+    /* LoRA actually shifts logits meaningfully vs base, and matches merged weights to float precision! */
+    assert(max_diff_base > 1e-3f);
+    assert(max_diff_merged < 1e-4f);
+
+    /* Single-token decode step (B=1) must ALSO match merged weights exactly */
+    ll = lfm3_forward_token(&c_lora,   &m_base,   9, true);
+    lm = lfm3_forward_token(&c_merged, &m_merged, 9, true);
+    float max_diff_tok = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float dm = fabsf(ll[i] - lm[i]);
+        if (dm > max_diff_tok) max_diff_tok = dm;
+    }
+    assert(max_diff_tok < 1e-4f);
+
+    /* Hot-swap to scale=0.0 and detach (NULL) must reproduce base logits identically */
+    lfm3_ctx_set_lora(&c_lora, &m_base, &lora_zero);
+    float *lz = lfm3_forward_batch(&c_lora, &m_base, seq, 5, true);
+    for (int i = 0; i < 32; i++) assert(fabsf(lz[i] - base_logits[i]) < 1e-6f);
+
+    lfm3_ctx_set_lora(&c_lora, &m_base, NULL);
+    float *ld = lfm3_forward_batch(&c_lora, &m_base, seq, 5, true);
+    for (int i = 0; i < 32; i++) assert(fabsf(ld[i] - base_logits[i]) < 1e-6f);
+
+    /* Verify public libkatsya C API hot-swap */
+    katsya_model_t *km = katsya_model_open(base_path);
+    assert(km != NULL);
+    katsya_lora_t *kl = katsya_lora_open(km, lora_path, SCALE);
+    assert(kl != NULL && katsya_lora_matched_pairs(kl) == 7 && katsya_lora_max_rank(kl) == (int)RANK);
+    katsya_ctx_t *kc = katsya_ctx_create(km, 64, 2, -1);
+    assert(kc != NULL);
+    katsya_ctx_set_lora(kc, kl);
+    katsya_gen_params_t gp = katsya_default_params();
+    gp.max_tokens = 4; gp.temperature = 0.0f; gp.raw_prompt = true;
+    int bytes_out = 0;
+    assert(katsya_generate(kc, "abc", &gp, count_tok_cb, &bytes_out) > 0);
+    katsya_ctx_set_lora(kc, NULL);
+    katsya_ctx_destroy(kc);
+    katsya_lora_close(kl);
+    katsya_model_close(km);
+
+    /* Adversarial LoRA validation: mismatched architecture must fail cleanly */
+    {
+        buf_t b = {0};
+        buf_put(&b, "GGUF", 4);
+        buf_u32(&b, 3);
+        buf_u64(&b, 0);
+        buf_u64(&b, 3);
+        buf_kv_str(&b, "general.type", "adapter");
+        buf_kv_str(&b, "adapter.type", "lora");
+        buf_kv_str(&b, "general.architecture", "lfm3"); /* mismatch vs qwen3! */
+        write_file_bytes(bad_path, b.buf, b.len);
+        free(b.buf);
+        lfm3_lora_t bad;
+        assert(lfm3_lora_load(&bad, bad_path, &m_base, 1.0f) == -1);
+    }
+
+    lfm3_ctx_free(&c_base);
+    lfm3_ctx_free(&c_lora);
+    lfm3_ctx_free(&c_merged);
+    lfm3_lora_free(&lora);
+    lfm3_lora_free(&lora_zero);
+    gguf_close(&g_base);
+    gguf_close(&g_merged);
+    unlink(base_path); unlink(lora_path); unlink(merged_path); unlink(bad_path);
+
+    printf("[PASS] test_lora_mathematical_parity_and_hotswap (batch_err=%.2e, decode_err=%.2e, shift=%.3f)\n",
+           max_diff_merged, max_diff_tok, max_diff_base);
+}
+
 static void test_tool_parser_and_sandbox(void) {
     lfm3_tool_call_t calls[4];
 
@@ -537,6 +809,7 @@ int main(void) {
     test_gguf_adversarial_malformed();
     test_pool_concurrency_stress();
     test_synthetic_gguf_end_to_end();
+    test_lora_mathematical_parity_and_hotswap();
     test_tool_parser_and_sandbox();
     printf("\nALL HERMETIC UNIT TESTS PASSED!\n");
     return 0;

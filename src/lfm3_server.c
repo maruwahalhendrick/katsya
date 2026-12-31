@@ -1,5 +1,6 @@
 #include "lfm3_server.h"
 #include "lfm3_json.h"
+#include "lfm3_lora.h"
 #include "lfm3_sampler.h"
 
 #include <arpa/inet.h>
@@ -29,6 +30,7 @@ typedef struct {
     const lfm3_model_t      *m;
     const lfm3_tokenizer_t  *tok;
     const lfm3_server_cfg_t *cfg;
+    lfm3_lora_t             *owned_lora; /* Dynamically swapped adapter owned by server */
     pthread_mutex_t          infer_mu;
     _Atomic int              infer_busy;
     _Atomic int              active_conns;
@@ -742,6 +744,98 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
     free(mname_esc);
 }
 
+/* Sandboxed path resolution inside --lora-dir for safe runtime POST /v1/lora hot-swap */
+static bool resolve_lora_in_dir(const char *lora_dir, const char *rel, char *out, size_t cap) {
+    if (!lora_dir || !lora_dir[0] || !rel || !rel[0]) return false;
+    char *dir_real = realpath(lora_dir, NULL);
+    if (!dir_real) return false;
+    size_t dlen = strlen(dir_real);
+
+    char cand[2048];
+    int n = (rel[0] == '/')
+        ? snprintf(cand, sizeof(cand), "%s", rel)
+        : snprintf(cand, sizeof(cand), "%s/%s", dir_real, rel);
+    if (n < 0 || (size_t)n >= sizeof(cand)) { free(dir_real); return false; }
+
+    char *res_real = realpath(cand, NULL);
+    if (!res_real) { free(dir_real); return false; }
+
+    bool inside = (strncmp(res_real, dir_real, dlen) == 0) &&
+                  (res_real[dlen] == '/' || (dlen == 1 && dir_real[0] == '/'));
+    if (inside && strlen(res_real) < cap) {
+        snprintf(out, cap, "%s", res_real);
+        free(res_real);
+        free(dir_real);
+        return true;
+    }
+    free(res_real);
+    free(dir_real);
+    return false;
+}
+
+static void handle_lora_swap(int cfd, srv_state_t *st, const char *body) {
+    const lfm3_server_cfg_t *cfg = st->cfg;
+    if (!cfg->lora_dir || !cfg->lora_dir[0]) {
+        send_http_json(cfd, 403, "Forbidden",
+                       "{\"error\":{\"message\":\"runtime LoRA hot-swap disabled (start with --lora-dir <dir>)\"}}");
+        return;
+    }
+    char rel[512] = {0};
+    float scale = 1.0f;
+    lfm3_json_get_string(body, "path", rel, sizeof(rel));
+    lfm3_json_get_float(body, "scale", &scale);
+
+    /* Empty path unloads any active adapter back to base weights */
+    if (rel[0] == '\0') {
+        pthread_mutex_lock(&st->infer_mu);
+        lfm3_ctx_set_lora(st->ctx, st->m, NULL);
+        if (st->owned_lora) {
+            lfm3_lora_free(st->owned_lora);
+            free(st->owned_lora);
+            st->owned_lora = NULL;
+        }
+        pthread_mutex_unlock(&st->infer_mu);
+        send_http_json(cfd, 200, "OK", "{\"status\":\"ok\",\"lora\":null,\"matched_pairs\":0}");
+        return;
+    }
+
+    char resolved[1024] = {0};
+    if (!resolve_lora_in_dir(cfg->lora_dir, rel, resolved, sizeof(resolved))) {
+        send_http_json(cfd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"invalid or out-of-sandbox LoRA path\"}}");
+        return;
+    }
+
+    lfm3_lora_t *next = (lfm3_lora_t *)calloc(1, sizeof(lfm3_lora_t));
+    if (!next) {
+        send_http_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"oom\"}}");
+        return;
+    }
+    if (lfm3_lora_load(next, resolved, st->m, scale) != 0) {
+        free(next);
+        send_http_json(cfd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"failed to load or validate GGUF LoRA adapter\"}}");
+        return;
+    }
+
+    pthread_mutex_lock(&st->infer_mu);
+    lfm3_ctx_set_lora(st->ctx, st->m, next);
+    if (st->owned_lora) {
+        lfm3_lora_free(st->owned_lora);
+        free(st->owned_lora);
+    }
+    st->owned_lora = next;
+    pthread_mutex_unlock(&st->infer_mu);
+
+    char *esc = lfm3_json_escape(rel);
+    char resp[512];
+    snprintf(resp, sizeof(resp),
+             "{\"status\":\"ok\",\"lora\":\"%s\",\"scale\":%.3f,\"matched_pairs\":%d,\"max_rank\":%d}",
+             esc, scale, next->n_tensors_matched, next->max_rank);
+    free(esc);
+    send_http_json(cfd, 200, "OK", resp);
+}
+
 static void *srv_conn_worker(void *arg) {
     srv_conn_t *conn = (srv_conn_t *)arg;
     srv_state_t *st  = conn->st;
@@ -849,6 +943,11 @@ static void *srv_conn_worker(void *arg) {
             send_http_json(cfd, 200, "OK", mb.data);
             ssb_free(&mb);
             free(me);
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/lora") == 0 && hdr_end) {
+            char *raw_body = hdr_end + 4;
+            char *decoded = is_chunked ? decode_chunked_body(raw_body, total - (size_t)(raw_body - req)) : NULL;
+            handle_lora_swap(cfd, st, is_chunked ? (decoded ? decoded : "") : raw_body);
+            free(decoded);
         } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/chat/completions") == 0 && hdr_end) {
             char *raw_body = hdr_end + 4;
             char *decoded = is_chunked ? decode_chunked_body(raw_body, total - (size_t)(raw_body - req)) : NULL;
@@ -961,6 +1060,12 @@ int lfm3_server_run(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_tokenizer
     while (atomic_load_explicit(&st.active_conns, memory_order_acquire) > 0) {
         struct timespec ts_wait = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
         nanosleep(&ts_wait, NULL);
+    }
+    if (st.owned_lora) {
+        lfm3_ctx_set_lora(st.ctx, st.m, NULL);
+        lfm3_lora_free(st.owned_lora);
+        free(st.owned_lora);
+        st.owned_lora = NULL;
     }
     pthread_mutex_destroy(&st.infer_mu);
     return 0;

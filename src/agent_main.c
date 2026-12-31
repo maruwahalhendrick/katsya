@@ -1,6 +1,7 @@
 #include "katsya.h"
 #include "lfm3_agent.h"
 #include "lfm3_gguf.h"
+#include "lfm3_lora.h"
 #include "lfm3_model.h"
 #include "lfm3_quant.h"
 #include "lfm3_sampler.h"
@@ -37,6 +38,8 @@ static void print_agent_usage(void) {
         "  --preset <name>    Tiny-model preset: general|triage|sec-audit|code-fix|extract\n"
         "  --json             Enforce valid JSON output with auto-repair/retry\n"
         "  --workdir <dir>    Working directory for agent tools (default: .)\n"
+        "  --lora <path>      Attach a standard GGUF LoRA adapter at runtime\n"
+        "  --lora-scale <f>   LoRA adapter multiplier (default: 1.0)\n"
         "  --session <path>   Append JSONL transcript to file\n",
         KATSYA_VERSION_STRING, lfm3_simd_info());
 }
@@ -60,6 +63,7 @@ int main(int argc, char **argv) {
     }
 
     const char *model_path  = NULL;
+    const char *lora_path   = NULL;
     const char *prompt      = NULL;
     const char *workdir     = ".";
     const char *preset      = "general";
@@ -71,6 +75,7 @@ int main(int argc, char **argv) {
     float temp       = 0.1f;
     float top_p      = 0.95f;
     float repeat_pen = 1.1f;
+    float lora_scale = 1.0f;
     uint64_t seed    = 42;
     bool  enable_thinking = false;
     bool  show_thinking   = false;
@@ -81,6 +86,8 @@ int main(int argc, char **argv) {
 
     for (int i = arg_start; i < argc; i++) {
         if ((strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--model") == 0) && i + 1 < argc) model_path = argv[++i];
+        else if (strcmp(argv[i], "--lora") == 0 && i + 1 < argc) lora_path = argv[++i];
+        else if (strcmp(argv[i], "--lora-scale") == 0 && i + 1 < argc) lora_scale = strtof(argv[++i], NULL);
         else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--prompt") == 0 || strcmp(argv[i], "--print") == 0) && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) n_threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) ctx_len = atoi(argv[++i]);
@@ -115,11 +122,23 @@ int main(int argc, char **argv) {
     if (lfm3_model_load(&m, &g) != 0) { gguf_close(&g); return 1; }
     lfm3_tokenizer_t tok;
     if (lfm3_tokenizer_init(&tok, &g) != 0) { gguf_close(&g); return 1; }
+    lfm3_lora_t lora;
+    bool has_lora = false;
+    if (lora_path) {
+        if (lfm3_lora_load(&lora, lora_path, &m, lora_scale) != 0) {
+            lfm3_tokenizer_free(&tok); gguf_close(&g); return 1;
+        }
+        has_lora = true;
+        fprintf(stderr, "[katsya-agent] LoRA attached: %s (pairs=%d, max_rank=%d, scale=%.2f)\n",
+                lora_path, lora.n_tensors_matched, lora.max_rank, lora_scale);
+    }
     bool use_q8 = (kv_q8_mode == 1) || (kv_q8_mode == -1 && m.h.arch != LFM3_ARCH_LFM3);
     lfm3_ctx_t ctx;
     if (lfm3_ctx_init(&ctx, &m, ctx_len, n_threads, use_q8) != 0) {
+        if (has_lora) lfm3_lora_free(&lora);
         lfm3_tokenizer_free(&tok); gguf_close(&g); return 1;
     }
+    if (has_lora) lfm3_ctx_set_lora(&ctx, &m, &lora);
 
     lfm3_sampler_t sampler;
     lfm3_sampler_init(&sampler, temp, top_k, top_p, 0.0f, repeat_pen, seed);
@@ -140,6 +159,7 @@ int main(int argc, char **argv) {
     int rc = lfm3_agent_run(&ctx, &m, &tok, &sampler, &acfg, prompt);
 
     lfm3_ctx_free(&ctx);
+    if (has_lora) lfm3_lora_free(&lora);
     lfm3_tokenizer_free(&tok);
     gguf_close(&g);
     return rc;
