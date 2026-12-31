@@ -15,6 +15,7 @@ extern "C" {
 #define LFM3_MAX_LAYERS   64
 #define LFM3_MAX_BATCH    8
 #define LFM3_MAX_HEAD_DIM 256
+#define LFM3_MAX_CKPTS    3
 
 typedef struct {
     const void *data;
@@ -97,6 +98,17 @@ typedef struct {
 typedef struct lfm3_lora lfm3_lora_t;
 
 typedef struct {
+    bool         valid;
+    int          pos;
+    int32_t     *tokens;
+    float       *conv_state[LFM3_MAX_LAYERS];
+    ggml_fp16_t *swa_k[LFM3_MAX_LAYERS];
+    ggml_fp16_t *swa_v[LFM3_MAX_LAYERS];
+    block_q8_0  *swa_k_q8[LFM3_MAX_LAYERS];
+    block_q8_0  *swa_v_q8[LFM3_MAX_LAYERS];
+} lfm3_ckpt_t;
+
+typedef struct {
     int            max_ctx;
     int            pos; /* Current sequence position (number of tokens processed) */
     int            n_threads;
@@ -113,6 +125,9 @@ typedef struct {
     block_q8_0    *k_cache_q8[LFM3_MAX_LAYERS];
     block_q8_0    *v_cache_q8[LFM3_MAX_LAYERS];
     int            kv_cap[LFM3_MAX_LAYERS];
+
+    /* Lightweight prefix checkpoints (ShortConv + SWA snapshots for LFM3; Dense GQA rolls back in O(1)) */
+    lfm3_ckpt_t    ckpts[LFM3_MAX_CKPTS];
 
     /* Precomputed RoPE inv_freq tables [head_dim/2] */
     float         *rope_inv_full;
@@ -163,8 +178,16 @@ float *lfm3_forward_token(lfm3_ctx_t *ctx, const lfm3_model_t *m, int32_t token,
 float *lfm3_forward_batch(lfm3_ctx_t *ctx, const lfm3_model_t *m,
                           const int32_t *tokens, int n_tokens, bool compute_last_logits);
 
-/* Check if current ctx state already matches prefix of tokens; resets only if diverged.
- * Returns number of tokens already cached (skip count). */
+/* Save a reusable prefix checkpoint in slot [0..LFM3_MAX_CKPTS-1] (e.g. slot 0 = system+tools).
+ * For LFM3 Tri-Hybrid, snapshots only mutable ShortConv + SWA ring buffers (~3.1 MB) while
+ * immutable FullAttn KV slots stay in place. Returns 0 on success, -1 on error. */
+int  lfm3_ctx_save_checkpoint(lfm3_ctx_t *ctx, const lfm3_model_t *m, int slot);
+void lfm3_ctx_clear_checkpoints(lfm3_ctx_t *ctx);
+
+/* Check if current ctx state or any saved checkpoint matches a prefix of tokens.
+ * - For Dense GQA (Qwen3/Qwen2.5/Llama): rolls back in O(1) to the exact Longest Common Prefix.
+ * - For Hybrid (LFM3): keeps exact prefix if matched, else restores deepest valid checkpoint <= LCP.
+ * Always leaves at least 1 uncached token so fresh logits are computed. Returns skip count. */
 int lfm3_ctx_prepare_prefix(lfm3_ctx_t *ctx, const lfm3_model_t *m,
                             const int32_t *tokens, int n_tokens);
 

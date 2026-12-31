@@ -1,6 +1,6 @@
 # `katsya` — Embeddable Pure-C11 Zero-Dependency Tiny-LLM (`<=2B`) Runtime
 
-`katsya` (`v4.5`) is an embeddable, zero-dependency **C11 multi-architecture GGUF inference library (`libkatsya.a` + `include/katsya.h`) with runtime GGUF LoRA adapter support**, standalone inference CLI & OpenAI HTTP/SSE server (**`katsya`**, `~171 KB` ELF, `-lm -lpthread` only), and separate companion micro-agent (**`katsya-agent`**) engineered for **legacy / constrained CPU hardware** (e.g., 2011 Intel Sandy Bridge laptops with **no AVX2/FMA/F16C** and **4–8 GiB RAM**).
+`katsya` (`v4.5.1`) is an embeddable, zero-dependency **C11 multi-architecture GGUF inference library (`libkatsya.a` + `include/katsya.h`) with runtime GGUF LoRA adapter support & LCP/checkpoint prefix caching**, standalone inference CLI & OpenAI HTTP/SSE server (**`katsya`**, `~184 KB` ELF, `-lm -lpthread` only), and separate companion micro-agent (**`katsya-agent`**) engineered for **legacy / constrained CPU hardware** (e.g., 2011 Intel Sandy Bridge laptops with **no AVX2/FMA/F16C** and **4–8 GiB RAM**).
 
 ---
 
@@ -10,7 +10,7 @@
 
 | Metric (`ThinkPad E430`, `i5-2520M`, `ctx=1024`, `t=2`) | `katsya` | `llama.cpp b12606` | Honest Verdict |
 | :--- | :---: | :---: | :--- |
-| **Engine Binary Footprint** | **`171 KB`** (`katsya` v4.5 w/ LoRA) / **`151 KB`** (v4.4 base) | `14.37 MB` core server libs | **`katsya` wins (~84x smaller)** |
+| **Engine Binary Footprint** | **`184 KB`** (`katsya` v4.5.1 w/ LoRA + LCP/ckpts) / **`151 KB`** (v4.4 base) | `14.37 MB` core server libs | **`katsya` wins (~78x smaller)** |
 | **External Dependencies** | **`libc` + `libm` + `libpthread` only** | CMake + shared `libggml`/`libllama` | **`katsya` wins (zero deps)** |
 | **LFM3-VL-2B `Q4_0` Prefill (`pp128`)** | **`8.84 t/s`** (`t=2`), **`10.11 t/s`** (`t=4`) | `6.55 t/s` (`t=2`), `6.78 t/s` (`t=4`) | **`katsya` wins (+35.0% to +49.1%)** |
 | **LFM3-1.7B `Q4_K_M` (`pp128` / `tg64`)** | **`14.86`** / `5.41 t/s` | `13.41` / **`5.58 t/s`** | **Mixed:** `katsya` +10.8% prefill, `llama.cpp` +3.1% decode |
@@ -21,15 +21,17 @@
 
 ---
 
-## Clean Unix Architecture (`v4.5`)
+## Clean Unix Architecture (`v4.5.1`)
 
 - **Core Library (`build/libkatsya.a` + `include/katsya.h` + `katsya.pc`):**
   - Opaque C11 ABI (`KATSYA_ABI_VERSION 1`) with **zero agent or HTTP code linked in**.
   - **4 GGUF Architectures:** `lfm3` Tri-Hybrid (`ShortConv L=7` + `SWA W=256` + Global Partial-RoPE), `qwen3` Dense GQA + QK-Norm, `qwen2` Dense GQA + Q/K/V biases, and `llama` (`Llama-3.2` / `SmolLM2`).
-  - **Runtime GGUF LoRA Adapters (`--lora` / `katsya_lora_open` / `katsya_ctx_set_lora`):** Standard `llama.cpp`-compatible GGUF LoRA (`convert_lora_to_gguf.py`, `F32`/`F16`/`BF16`, all attention + ShortConv + pre-SiLU FFN + embedding/output projections), zero-copy `mmap`, instant `<1 ms` hot-swap across professions without reloading the ~1 GB base model.
+  - **Runtime GGUF LoRA Adapters (`--lora` / `katsya_lora_open` / `katsya_ctx_set_lora`):** Standard `llama.cpp`-compatible GGUF LoRA (`convert_lora_to_gguf.py`, `F32`/`F16`/`BF16`, all attention + ShortConv + pre-SiLU FFN + embedding/output projections), zero-copy `mmap`, thread-pool parallelized prefill (`lfm3_lora_apply_pool`), and instant `<1.5 ms` hot-swap across professions without reloading the ~1 GB base model.
+  - **LCP Prefix Rollback & Lightweight `LFM3` Multi-Slot Checkpoints:** Dense GQA models (`Qwen3`/`Qwen2.5`/`Llama`) roll back in O(1) (`0` extra RAM) to any Longest Common Prefix; `LFM3` Tri-Hybrid snapshots only mutable `ShortConv` + `SWA` rings (`~3.1 MB` per slot, keeping immutable `FullAttn` KV intact) to preserve `system + tools` across multi-turn tool calls and new questions (**`22.9x–30.5x`** faster warm prefill on 8-tool agent sessions).
   - **Memory-Safe & Concurrency-Hardened:** Overflow-safe GGUF bounds checks (full tensor payload validation + header caps), Dekker `memory_order_seq_cst` thread-pool wake/sleep protocol (verified under **TSan** + **ASan/UBSan**), and `tokenizer.ggml.pre` multi-digit parity (`\p{N}{1,3}` vs `\p{N}`).
-- **Engine CLI & Server (`build/katsya`, `~171 KB`):**
+- **Engine CLI & Server (`build/katsya`, `~184 KB`):**
   - Subcommands: `inspect`, `run`, `bench`, `serve` (all supporting `--lora <adapter.gguf> --lora-scale <f>`).
+  - Exact Turn-2 tool-call replay cache + native `LFM3` XML `<function=...>` fallback re-serialization + automatic Slot-0 `system + tools` checkpointing for multi-turn agent harnesses (`pi`, `omp`, OpenAI SDK).
   - Non-blocking `/health` & `/v1/models` during active inference, opt-in `--cors-origin` (disabled by default), sandboxed `POST /v1/lora` runtime hot-swap (opt-in via `--lora-dir <dir>` with `realpath()` containment), Bearer auth, chunked transfer, and OpenAI SSE streaming.
 - **Companion Micro-Agent (`build/katsya-agent`):**
   - Separated from the core engine; provides `chat` and `agent` (`--preset triage|sec-audit|code-fix|extract|general`, `--lora`, `--readonly`, `--safe`, `--json`, deterministic C pre-digest tools `log_triage`, `sec_audit`, `sys_diag`, and `realpath()` workdir containment).

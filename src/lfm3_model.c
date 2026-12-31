@@ -421,9 +421,33 @@ oom:
     return -1;
 }
 
+static void ckpt_free(lfm3_ckpt_t *ck) {
+    if (!ck) return;
+    free(ck->tokens);
+    for (int i = 0; i < LFM3_MAX_LAYERS; i++) {
+        free(ck->conv_state[i]);
+        free(ck->swa_k[i]);
+        free(ck->swa_v[i]);
+        free(ck->swa_k_q8[i]);
+        free(ck->swa_v_q8[i]);
+    }
+    memset(ck, 0, sizeof(*ck));
+}
+
+void lfm3_ctx_clear_checkpoints(lfm3_ctx_t *ctx) {
+    if (!ctx) return;
+    for (int s = 0; s < LFM3_MAX_CKPTS; s++) {
+        ctx->ckpts[s].valid = false;
+        ctx->ckpts[s].pos   = 0;
+    }
+}
+
 void lfm3_ctx_free(lfm3_ctx_t *ctx) {
     if (!ctx) return;
     lfm3_pool_destroy(ctx->pool);
+    for (int s = 0; s < LFM3_MAX_CKPTS; s++) {
+        ckpt_free(&ctx->ckpts[s]);
+    }
     for (int i = 0; i < LFM3_MAX_LAYERS; i++) {
         free(ctx->conv_state[i]);
         free(ctx->k_cache[i]);
@@ -460,6 +484,7 @@ void lfm3_ctx_reset(lfm3_ctx_t *ctx, const lfm3_model_t *m) {
     }
     ctx->pos = 0;
     ctx->token_history_len = 0;
+    lfm3_ctx_clear_checkpoints(ctx);
 }
 
 void lfm3_ctx_set_lora(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_lora_t *lora) {
@@ -467,16 +492,154 @@ void lfm3_ctx_set_lora(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_lora_t
     if (ctx->lora != lora) {
         ctx->lora = lora;
         if (m) lfm3_ctx_reset(ctx, m);
+        else lfm3_ctx_clear_checkpoints(ctx);
     }
+}
+
+static bool model_has_mutable_state(const lfm3_model_t *m) {
+    for (int i = 0; i < m->h.n_layer; i++) {
+        if (m->h.is_recr[i] || m->h.is_swa[i]) return true;
+    }
+    return false;
+}
+
+int lfm3_ctx_save_checkpoint(lfm3_ctx_t *ctx, const lfm3_model_t *m, int slot) {
+    if (!ctx || !m || slot < 0 || slot >= LFM3_MAX_CKPTS) return -1;
+    if (ctx->pos <= 0 || ctx->token_history_len != ctx->pos) return -1;
+
+    /* Dense GQA models roll back to any LCP in O(1) without needing snapshots */
+    if (!model_has_mutable_state(m)) return 0;
+
+    lfm3_ckpt_t *ck = &ctx->ckpts[slot];
+    const lfm3_hparams_t *h = &m->h;
+    int d_conv = h->l_cache - 1;
+
+    if (!ck->tokens) {
+        ck->tokens = (int32_t *)malloc((size_t)ctx->max_ctx * sizeof(int32_t));
+        if (!ck->tokens) return -1;
+    }
+    memcpy(ck->tokens, ctx->token_history, (size_t)ctx->pos * sizeof(int32_t));
+
+    for (int i = 0; i < h->n_layer; i++) {
+        if (h->is_recr[i] && d_conv > 0 && ctx->conv_state[i]) {
+            size_t bytes = (size_t)h->n_embd * (size_t)d_conv * sizeof(float);
+            if (!ck->conv_state[i]) {
+                ck->conv_state[i] = (float *)aligned_calloc(bytes, NULL);
+                if (!ck->conv_state[i]) { ck->valid = false; return -1; }
+            }
+            memcpy(ck->conv_state[i], ctx->conv_state[i], bytes);
+        } else if (h->is_swa[i]) {
+            int cap = ctx->kv_cap[i];
+            int layer_kv_dim = h->n_head_kv[i] * h->head_dim;
+            if (ctx->kv_q8) {
+                size_t bytes = (size_t)cap * (size_t)(layer_kv_dim / QK8_0) * sizeof(block_q8_0);
+                if (!ck->swa_k_q8[i]) {
+                    ck->swa_k_q8[i] = (block_q8_0 *)aligned_calloc(bytes, NULL);
+                    ck->swa_v_q8[i] = (block_q8_0 *)aligned_calloc(bytes, NULL);
+                    if (!ck->swa_k_q8[i] || !ck->swa_v_q8[i]) { ck->valid = false; return -1; }
+                }
+                memcpy(ck->swa_k_q8[i], ctx->k_cache_q8[i], bytes);
+                memcpy(ck->swa_v_q8[i], ctx->v_cache_q8[i], bytes);
+            } else {
+                size_t bytes = (size_t)cap * (size_t)layer_kv_dim * sizeof(ggml_fp16_t);
+                if (!ck->swa_k[i]) {
+                    ck->swa_k[i] = (ggml_fp16_t *)aligned_calloc(bytes, NULL);
+                    ck->swa_v[i] = (ggml_fp16_t *)aligned_calloc(bytes, NULL);
+                    if (!ck->swa_k[i] || !ck->swa_v[i]) { ck->valid = false; return -1; }
+                }
+                memcpy(ck->swa_k[i], ctx->k_cache[i], bytes);
+                memcpy(ck->swa_v[i], ctx->v_cache[i], bytes);
+            }
+        }
+    }
+
+    ck->pos   = ctx->pos;
+    ck->valid = true;
+    return 0;
+}
+
+static void ckpt_restore(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_ckpt_t *ck) {
+    const lfm3_hparams_t *h = &m->h;
+    int d_conv = h->l_cache - 1;
+    for (int i = 0; i < h->n_layer; i++) {
+        if (h->is_recr[i] && d_conv > 0 && ctx->conv_state[i] && ck->conv_state[i]) {
+            size_t bytes = (size_t)h->n_embd * (size_t)d_conv * sizeof(float);
+            memcpy(ctx->conv_state[i], ck->conv_state[i], bytes);
+        } else if (h->is_swa[i]) {
+            int cap = ctx->kv_cap[i];
+            int layer_kv_dim = h->n_head_kv[i] * h->head_dim;
+            if (ctx->kv_q8 && ck->swa_k_q8[i] && ck->swa_v_q8[i]) {
+                size_t bytes = (size_t)cap * (size_t)(layer_kv_dim / QK8_0) * sizeof(block_q8_0);
+                memcpy(ctx->k_cache_q8[i], ck->swa_k_q8[i], bytes);
+                memcpy(ctx->v_cache_q8[i], ck->swa_v_q8[i], bytes);
+            } else if (!ctx->kv_q8 && ck->swa_k[i] && ck->swa_v[i]) {
+                size_t bytes = (size_t)cap * (size_t)layer_kv_dim * sizeof(ggml_fp16_t);
+                memcpy(ctx->k_cache[i], ck->swa_k[i], bytes);
+                memcpy(ctx->v_cache[i], ck->swa_v[i], bytes);
+            }
+        }
+    }
+    memcpy(ctx->token_history, ck->tokens, (size_t)ck->pos * sizeof(int32_t));
+    ctx->pos = ck->pos;
+    ctx->token_history_len = ck->pos;
 }
 
 int lfm3_ctx_prepare_prefix(lfm3_ctx_t *ctx, const lfm3_model_t *m,
                             const int32_t *tokens, int n_tokens) {
-    if (ctx->pos > 0 && ctx->pos < n_tokens && ctx->token_history_len == ctx->pos) {
-        if (memcmp(ctx->token_history, tokens, (size_t)ctx->pos * sizeof(int32_t)) == 0) {
-            return ctx->pos;
+    if (!ctx || !m || !tokens || n_tokens <= 0) return 0;
+
+    /* Compute longest common prefix with current live context */
+    int max_cmp = (ctx->token_history_len == ctx->pos && ctx->pos > 0) ? ctx->pos : 0;
+    if (max_cmp > n_tokens) max_cmp = n_tokens;
+    int lcp = 0;
+    while (lcp < max_cmp && ctx->token_history[lcp] == tokens[lcp]) lcp++;
+
+    /* Always leave at least 1 token to forward so fresh logits are computed */
+    int max_reuse = n_tokens - 1;
+    if (max_reuse <= 0) {
+        lfm3_ctx_reset(ctx, m);
+        return 0;
+    }
+
+    /* Fast path 1: Dense GQA (Qwen3 / Qwen2.5 / Llama) — arbitrary O(1) LCP rollback! */
+    if (!model_has_mutable_state(m)) {
+        int keep = lcp < max_reuse ? lcp : max_reuse;
+        ctx->pos = keep;
+        ctx->token_history_len = keep;
+        return keep;
+    }
+
+    /* Fast path 2: Hybrid (LFM3) exact full match — continue directly from current state */
+    if (ctx->pos > 0 && ctx->pos <= max_reuse && lcp == ctx->pos) {
+        return ctx->pos;
+    }
+
+    /* Fast path 3: Hybrid (LFM3) checkpoint restore — pick deepest valid checkpoint <= max_reuse
+     * whose saved token prefix matches `tokens[0..ck->pos]`. FullAttn KV slots 0..ck->pos-1 are
+     * untouched because all checkpoints > best_pos are invalidated on rollback! */
+    int best_slot = -1;
+    int best_pos  = 0;
+    for (int s = 0; s < LFM3_MAX_CKPTS; s++) {
+        const lfm3_ckpt_t *ck = &ctx->ckpts[s];
+        if (!ck->valid || ck->pos <= 0 || ck->pos > max_reuse) continue;
+        if (ck->pos > best_pos && memcmp(ck->tokens, tokens, (size_t)ck->pos * sizeof(int32_t)) == 0) {
+            best_pos  = ck->pos;
+            best_slot = s;
         }
     }
+
+    if (best_slot >= 0) {
+        /* Invalidate any checkpoint deeper than best_pos because FullAttn KV >= best_pos will be overwritten */
+        for (int s = 0; s < LFM3_MAX_CKPTS; s++) {
+            if (ctx->ckpts[s].valid && ctx->ckpts[s].pos > best_pos) {
+                ctx->ckpts[s].valid = false;
+                ctx->ckpts[s].pos   = 0;
+            }
+        }
+        ckpt_restore(ctx, m, &ctx->ckpts[best_slot]);
+        return best_pos;
+    }
+
     lfm3_ctx_reset(ctx, m);
     return 0;
 }
@@ -939,7 +1102,7 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             quantize_activations(ctx, ctx->xb, n_embd, B, q8k, q80);
             run_matmul(ctx, &L->sc_in_proj, ctx->xb, ctx->bcx, B);
             if (ll && ll->sc_in_proj.a_data) {
-                lfm3_lora_apply(&ll->sc_in_proj, ctx->xb, ctx->bcx, B, lscale);
+                lfm3_lora_apply_pool(ctx->pool, &ll->sc_in_proj, ctx->xb, ctx->bcx, B, lscale);
             }
 
             float *state = ctx->conv_state[il];
@@ -985,7 +1148,7 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             quantize_activations(ctx, ctx->xb2, n_embd, B, q8k, q80);
             run_matmul(ctx, &L->sc_out_proj, ctx->xb2, ctx->xb, B);
             if (ll && ll->sc_out_proj.a_data) {
-                lfm3_lora_apply(&ll->sc_out_proj, ctx->xb2, ctx->xb, B, lscale);
+                lfm3_lora_apply_pool(ctx->pool, &ll->sc_out_proj, ctx->xb2, ctx->xb, B, lscale);
             }
         } else {
             int n_kv   = h->n_head_kv[il];
@@ -1003,10 +1166,10 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
                               ctx->q, ctx->k, ctx->v, ctx->gate, B };
             lfm3_pool_run(ctx->pool, qkvg_worker, &qj);
             if (ll) {
-                if (ll->wq.a_data) lfm3_lora_apply(&ll->wq, ctx->xb, ctx->q, B, lscale);
-                if (ll->wk.a_data) lfm3_lora_apply(&ll->wk, ctx->xb, ctx->k, B, lscale);
-                if (ll->wv.a_data) lfm3_lora_apply(&ll->wv, ctx->xb, ctx->v, B, lscale);
-                if (has_gate && ll->wgate.a_data) lfm3_lora_apply(&ll->wgate, ctx->xb, ctx->gate, B, lscale);
+                if (ll->wq.a_data) lfm3_lora_apply_pool(ctx->pool, &ll->wq, ctx->xb, ctx->q, B, lscale);
+                if (ll->wk.a_data) lfm3_lora_apply_pool(ctx->pool, &ll->wk, ctx->xb, ctx->k, B, lscale);
+                if (ll->wv.a_data) lfm3_lora_apply_pool(ctx->pool, &ll->wv, ctx->xb, ctx->v, B, lscale);
+                if (has_gate && ll->wgate.a_data) lfm3_lora_apply_pool(ctx->pool, &ll->wgate, ctx->xb, ctx->gate, B, lscale);
             }
 
             const float *inv_freq = L->is_swa ? ctx->rope_inv_swa : ctx->rope_inv_full;
@@ -1062,7 +1225,7 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
             quantize_activations(ctx, ctx->xb2, q_dim, B, wo_q8k, wo_q80);
             run_matmul(ctx, &L->wo, ctx->xb2, ctx->xb, B);
             if (ll && ll->wo.a_data) {
-                lfm3_lora_apply(&ll->wo, ctx->xb2, ctx->xb, B, lscale);
+                lfm3_lora_apply_pool(ctx->pool, &ll->wo, ctx->xb2, ctx->xb, B, lscale);
             }
         }
 
@@ -1114,7 +1277,7 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
         quantize_activations(ctx, ctx->hb, n_ff, ffn_B, fd_q8k, fd_q80);
         run_matmul(ctx, &L->ffn_down, ctx->hb, ctx->xb, ffn_B);
         if (ll && ll->ffn_down.a_data) {
-            lfm3_lora_apply(&ll->ffn_down, ctx->hb, ctx->xb, ffn_B, lscale);
+            lfm3_lora_apply_pool(ctx->pool, &ll->ffn_down, ctx->hb, ctx->xb, ffn_B, lscale);
         }
 
         /* Fused Sandwich Post-FFN RMSNorm + Residual Add */
@@ -1135,7 +1298,7 @@ static float *lfm3_forward_chunk(lfm3_ctx_t *ctx, const lfm3_model_t *m,
     quantize_activations(ctx, ctx->xb, n_embd, 1, out_q8k, out_q80);
     run_matmul(ctx, &m->output_weight, ctx->xb, ctx->logits, 1);
     if (lora && lora->output_weight.a_data) {
-        lfm3_lora_apply(&lora->output_weight, ctx->xb, ctx->logits, 1, lscale);
+        lfm3_lora_apply_pool(ctx->pool, &lora->output_weight, ctx->xb, ctx->logits, 1, lscale);
     }
 
     return ctx->logits;

@@ -68,7 +68,7 @@ $(AGENT_BIN): $(AGMAIN_OBJ) $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) | build
 	@ls -lh $@
 
 $(PC_FILE): | build
-	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: libkatsya\nDescription: Pure-C11 zero-dependency tiny-LLM inference engine with runtime GGUF LoRA\nVersion: 4.5.0\nLibs: -L$${libdir} -lkatsya -lm -lpthread\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
+	@printf 'prefix=%s\nexec_prefix=$${prefix}\nlibdir=$${exec_prefix}/lib\nincludedir=$${prefix}/include\n\nName: libkatsya\nDescription: Pure-C11 zero-dependency tiny-LLM inference engine with runtime GGUF LoRA\nVersion: 4.5.1\nLibs: -L$${libdir} -lkatsya -lm -lpthread\nCflags: -I$${includedir}\n' "$(PREFIX)" > $@
 
 $(TEST_BIN): tests/test_unit.c $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) | build
 	$(CC) $(CFLAGS) tests/test_unit.c $(JSON_OBJ) $(AGENT_OBJ) $(LIB_STATIC) -o $@ $(LDFLAGS)

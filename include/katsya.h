@@ -12,8 +12,8 @@ extern "C" {
 #define KATSYA_ABI_VERSION    1
 #define KATSYA_VERSION_MAJOR  4
 #define KATSYA_VERSION_MINOR  5
-#define KATSYA_VERSION_PATCH  0
-#define KATSYA_VERSION_STRING "4.5.0"
+#define KATSYA_VERSION_PATCH  1
+#define KATSYA_VERSION_STRING "4.5.1"
 
 /* Opaque ABI handles — internal layouts may change without breaking binary compatibility */
 typedef struct katsya_model katsya_model_t;

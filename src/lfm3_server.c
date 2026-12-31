@@ -25,17 +25,95 @@ static void srv_sig_handler(int sig) {
     g_srv_stop = 1;
 }
 
+#define SRV_REPLAY_SLOTS 8
+
+typedef struct {
+    char  call_id[64];
+    char *raw_assistant; /* Exact think_prefix + generated raw text for 100% Turn-2 token match */
+} srv_replay_t;
+
 typedef struct {
     lfm3_ctx_t              *ctx;
     const lfm3_model_t      *m;
     const lfm3_tokenizer_t  *tok;
     const lfm3_server_cfg_t *cfg;
     lfm3_lora_t             *owned_lora; /* Dynamically swapped adapter owned by server */
+    srv_replay_t             replay[SRV_REPLAY_SLOTS];
+    int                      replay_next;
     pthread_mutex_t          infer_mu;
     _Atomic int              infer_busy;
     _Atomic int              active_conns;
     _Atomic uint64_t         req_seq;
 } srv_state_t;
+
+static void srv_replay_store(srv_state_t *st, const char *call_id, const char *think_pfx, const char *raw_text) {
+    if (!st || !call_id || !call_id[0] || !raw_text) return;
+    int idx = st->replay_next % SRV_REPLAY_SLOTS;
+    st->replay_next = (idx + 1) % SRV_REPLAY_SLOTS;
+    free(st->replay[idx].raw_assistant);
+    snprintf(st->replay[idx].call_id, sizeof(st->replay[idx].call_id), "%s", call_id);
+    size_t lp = think_pfx ? strlen(think_pfx) : 0;
+    size_t lr = strlen(raw_text);
+    char *buf = (char *)malloc(lp + lr + 1);
+    if (buf) {
+        if (lp) memcpy(buf, think_pfx, lp);
+        memcpy(buf + lp, raw_text, lr + 1);
+    }
+    st->replay[idx].raw_assistant = buf;
+}
+
+static const char *srv_replay_lookup(const srv_state_t *st, const char *call_id) {
+    if (!st || !call_id || !call_id[0]) return NULL;
+    for (int i = 0; i < SRV_REPLAY_SLOTS; i++) {
+        if (st->replay[i].raw_assistant && strcmp(st->replay[i].call_id, call_id) == 0) {
+            return st->replay[i].raw_assistant;
+        }
+    }
+    return NULL;
+}
+
+/* Serialize a tool call in LFM3 native XML format:
+ * <tool_call>\n<function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>\n</tool_call> */
+static void append_lfm3_xml_tool_call(katsya_sb_t *out, const char *fname, const char *args_json) {
+    katsya_sb_append(out, "<tool_call>\n<function=");
+    katsya_sb_append(out, fname);
+    katsya_sb_append(out, ">\n");
+    const char *p = args_json;
+    if (p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '{') {
+            p++;
+            while (*p) {
+                while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+                if (*p == '}' || *p == '\0' || *p != '"') break;
+                const char *ks = p + 1;
+                const char *ae = lfm3_json_skip_str(p);
+                if (ae <= ks || *(ae - 1) != '"') break;
+                size_t klen = (size_t)((ae - 1) - ks);
+                p = ae;
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (*p != ':') break;
+                p++;
+                while (*p && isspace((unsigned char)*p)) p++;
+                const char *vend = lfm3_json_skip_val(p);
+                if (vend <= p) break;
+
+                katsya_sb_append(out, "<parameter=");
+                katsya_sb_append_n(out, ks, klen);
+                katsya_sb_append(out, ">\n");
+                if (*p == '"') {
+                    char *dec = lfm3_json_decode_str(p);
+                    if (dec) { katsya_sb_append(out, dec); free(dec); }
+                } else {
+                    katsya_sb_append_n(out, p, (size_t)(vend - p));
+                }
+                katsya_sb_append(out, "\n</parameter>\n");
+                p = vend;
+            }
+        }
+    }
+    katsya_sb_append(out, "</function>\n</tool_call>");
+}
 
 typedef struct {
     srv_state_t *st;
@@ -190,8 +268,10 @@ static void srv_append_role(ssb_t *out, const lfm3_tokenizer_t *tok, const char 
 }
 
 /* Serialize OpenAI messages[] + tools[] into model-native ChatML or Llama-3 format (preserving prefix KV reuse!) */
-static char *build_prompt_from_request(const lfm3_model_t *m, const lfm3_tokenizer_t *tok,
-                                       const char *body, bool enable_thinking) {
+static char *build_prompt_from_request(const srv_state_t *st, const lfm3_model_t *m,
+                                       const lfm3_tokenizer_t *tok, const char *body,
+                                       bool enable_thinking, size_t *out_sys_prefix_bytes) {
+    if (out_sys_prefix_bytes) *out_sys_prefix_bytes = 0;
     bool l3 = srv_is_llama3(tok);
     const char *tend = l3 ? "<|eot_id|>" : "<|im_end|>\n";
     ssb_t out;
@@ -233,6 +313,7 @@ static char *build_prompt_from_request(const lfm3_model_t *m, const lfm3_tokeniz
         ssb_addn(&out, tools_block.data, tools_block.len);
         ssb_add(&out, tend);
         injected_tools = true;
+        if (out_sys_prefix_bytes && *out_sys_prefix_bytes == 0) *out_sys_prefix_bytes = out.len;
     }
 
     if (mv && *mv == '[') {
@@ -255,51 +336,80 @@ static char *build_prompt_from_request(const lfm3_model_t *m, const lfm3_tokeniz
                     srv_append_role(&out, tok, emit_role);
 
                     if (strcmp(role, "assistant") == 0) {
-                        /* Prefix parity with generation prompt */
-                        ssb_add(&out, lfm3_chat_think_prefix(m, false));
-                        append_message_content(&out, obj);
-                        /* Re-emit assistant tool_calls history if present */
                         const char *tcv = srv_find_top_key(obj, "tool_calls");
+                        const char *replayed = NULL;
+                        /* Fast exact-token replay if this assistant turn's tool_call id was generated by us */
                         if (tcv && *tcv == '[') {
-                            const char *tp = tcv + 1;
-                            while (*tp) {
-                                while (*tp && (isspace((unsigned char)*tp) || *tp == ',')) tp++;
-                                if (*tp == ']' || *tp == '\0') break;
-                                const char *tend = srv_skip_val(tp);
-                                if (*tp == '{' && tend > tp) {
-                                    size_t tlen = (size_t)(tend - tp);
-                                    char *tcobj = (char *)malloc(tlen + 1);
-                                    if (tcobj) {
-                                        memcpy(tcobj, tp, tlen);
-                                        tcobj[tlen] = '\0';
-                                        const char *fn = srv_find_top_key(tcobj, "function");
-                                        if (fn && *fn == '{') {
-                                            const char *fend = srv_skip_val(fn);
-                                            size_t flen = (size_t)(fend - fn);
-                                            char *fobj = (char *)malloc(flen + 1);
-                                            if (fobj) {
-                                                memcpy(fobj, fn, flen);
-                                                fobj[flen] = '\0';
-                                                char fname[128] = {0};
-                                                char *fargs = (char *)malloc(flen + 16);
-                                                if (lfm3_json_get_string(fobj, "name", fname, sizeof(fname)) && fargs) {
-                                                    if (!lfm3_json_get_string(fobj, "arguments", fargs, flen + 16)) {
-                                                        strcpy(fargs, "{}");
-                                                    }
-                                                    ssb_add(&out, "\n<tool_call>{\"name\":\"");
-                                                    ssb_add(&out, fname);
-                                                    ssb_add(&out, "\",\"arguments\":");
-                                                    ssb_add(&out, fargs);
-                                                    ssb_add(&out, "}</tool_call>");
-                                                }
-                                                free(fargs);
-                                                free(fobj);
-                                            }
-                                        }
-                                        free(tcobj);
+                            const char *tp0 = tcv + 1;
+                            while (*tp0 && isspace((unsigned char)*tp0)) tp0++;
+                            if (*tp0 == '{') {
+                                const char *te0 = srv_skip_val(tp0);
+                                size_t tl0 = (size_t)(te0 - tp0);
+                                char *first_tc = (char *)malloc(tl0 + 1);
+                                if (first_tc) {
+                                    memcpy(first_tc, tp0, tl0);
+                                    first_tc[tl0] = '\0';
+                                    char cid[64] = {0};
+                                    if (lfm3_json_get_string(first_tc, "id", cid, sizeof(cid))) {
+                                        replayed = srv_replay_lookup(st, cid);
                                     }
+                                    free(first_tc);
                                 }
-                                tp = tend;
+                            }
+                        }
+
+                        if (replayed) {
+                            ssb_add(&out, replayed);
+                        } else {
+                            /* Prefix parity with generation prompt */
+                            ssb_add(&out, lfm3_chat_think_prefix(m, false));
+                            append_message_content(&out, obj);
+                            /* Re-emit assistant tool_calls history in model-native format (LFM3 XML vs JSON) */
+                            if (tcv && *tcv == '[') {
+                                const char *tp = tcv + 1;
+                                while (*tp) {
+                                    while (*tp && (isspace((unsigned char)*tp) || *tp == ',')) tp++;
+                                    if (*tp == ']' || *tp == '\0') break;
+                                    const char *tend_tc = srv_skip_val(tp);
+                                    if (*tp == '{' && tend_tc > tp) {
+                                        size_t tlen = (size_t)(tend_tc - tp);
+                                        char *tcobj = (char *)malloc(tlen + 1);
+                                        if (tcobj) {
+                                            memcpy(tcobj, tp, tlen);
+                                            tcobj[tlen] = '\0';
+                                            const char *fn = srv_find_top_key(tcobj, "function");
+                                            if (fn && *fn == '{') {
+                                                const char *fend = srv_skip_val(fn);
+                                                size_t flen = (size_t)(fend - fn);
+                                                char *fobj = (char *)malloc(flen + 1);
+                                                if (fobj) {
+                                                    memcpy(fobj, fn, flen);
+                                                    fobj[flen] = '\0';
+                                                    char fname[128] = {0};
+                                                    char *fargs = (char *)malloc(flen + 16);
+                                                    if (lfm3_json_get_string(fobj, "name", fname, sizeof(fname)) && fargs) {
+                                                        if (!lfm3_json_get_string(fobj, "arguments", fargs, flen + 16)) {
+                                                            strcpy(fargs, "{}");
+                                                        }
+                                                        if (m->h.arch == LFM3_ARCH_LFM3) {
+                                                            append_lfm3_xml_tool_call(&out, fname, fargs);
+                                                        } else {
+                                                            ssb_add(&out, "\n<tool_call>{\"name\":\"");
+                                                            ssb_add(&out, fname);
+                                                            ssb_add(&out, "\",\"arguments\":");
+                                                            ssb_add(&out, fargs);
+                                                            ssb_add(&out, "}</tool_call>");
+                                                        }
+                                                    }
+                                                    free(fargs);
+                                                    free(fobj);
+                                                }
+                                            }
+                                            free(tcobj);
+                                        }
+                                    }
+                                    tp = tend_tc;
+                                }
                             }
                         }
                     } else if (strcmp(role, "tool") == 0) {
@@ -323,6 +433,9 @@ static char *build_prompt_from_request(const lfm3_model_t *m, const lfm3_tokeniz
                     }
 
                     ssb_add(&out, tend);
+                    if (strcmp(role, "system") == 0 && out_sys_prefix_bytes && *out_sys_prefix_bytes == 0) {
+                        *out_sys_prefix_bytes = out.len;
+                    }
                     free(obj);
                 }
             }
@@ -442,7 +555,8 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
     if (max_tokens <= 0) max_tokens = 512;
     if (max_tokens > ctx->max_ctx) max_tokens = ctx->max_ctx;
 
-    char *prompt = build_prompt_from_request(m, tok, body, enable_thinking);
+    size_t sys_prefix_bytes = 0;
+    char *prompt = build_prompt_from_request(st, m, tok, body, enable_thinking, &sys_prefix_bytes);
     if (!prompt) {
         send_http_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"oom\"}}");
         return;
@@ -451,6 +565,20 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
     int32_t *ids = (int32_t *)malloc((size_t)ctx->max_ctx * sizeof(int32_t));
     if (!ids) { free(prompt); send_http_json(cfd, 500, "Internal Server Error", "{\"error\":{\"message\":\"oom\"}}"); return; }
     int n_prompt = lfm3_tokenize(tok, prompt, strlen(prompt), ids, ctx->max_ctx - 8, true);
+
+    /* Identify exact system+tools prefix token count for reusable Slot-0 checkpoint */
+    int sys_tok_len = 0;
+    if (sys_prefix_bytes > 0 && sys_prefix_bytes < strlen(prompt) && n_prompt > 0) {
+        int32_t *sys_ids = (int32_t *)malloc((size_t)ctx->max_ctx * sizeof(int32_t));
+        if (sys_ids) {
+            int n_sys = lfm3_tokenize(tok, prompt, sys_prefix_bytes, sys_ids, ctx->max_ctx - 8, true);
+            if (n_sys > 0 && n_sys < n_prompt &&
+                memcmp(sys_ids, ids, (size_t)n_sys * sizeof(int32_t)) == 0) {
+                sys_tok_len = n_sys;
+            }
+            free(sys_ids);
+        }
+    }
     free(prompt);
 
     if (n_prompt <= 0) {
@@ -459,12 +587,21 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
         return;
     }
 
+    struct timespec ts_pp0, ts_pp1;
+    clock_gettime(CLOCK_MONOTONIC, &ts_pp0);
+
     int cached = lfm3_ctx_prepare_prefix(ctx, m, ids, n_prompt);
     float *logits = NULL;
-    if (n_prompt > cached) {
+    if (sys_tok_len > 0 && cached < sys_tok_len && sys_tok_len < n_prompt) {
+        /* Two-phase prefill: compute & snapshot system+tools into Slot 0 so new questions skip it! */
+        lfm3_forward_batch(ctx, m, ids + cached, sys_tok_len - cached, false);
+        lfm3_ctx_save_checkpoint(ctx, m, 0);
+        logits = lfm3_forward_batch(ctx, m, ids + sys_tok_len, n_prompt - sys_tok_len, true);
+    } else if (n_prompt > cached) {
         logits = lfm3_forward_batch(ctx, m, ids + cached, n_prompt - cached, true);
     } else {
         lfm3_ctx_reset(ctx, m);
+        cached = 0;
         logits = lfm3_forward_batch(ctx, m, ids, n_prompt, true);
     }
     free(ids);
@@ -473,6 +610,17 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
         send_http_json(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"context window exceeded\"}}");
         return;
     }
+
+    /* Save pre-generation turn boundary in Slot 1 so even modified Turn-2 replays skip user1 */
+    if (n_prompt > sys_tok_len + 4) {
+        lfm3_ctx_save_checkpoint(ctx, m, 1);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &ts_pp1);
+    double pp_ms = ((double)(ts_pp1.tv_sec - ts_pp0.tv_sec) * 1000.0) +
+                   ((double)(ts_pp1.tv_nsec - ts_pp0.tv_nsec) * 1e-6);
+    fprintf(stderr, "[katsya-server] prompt=%d cached=%d prefill=%d (%.1fms, sys_ckpt=%d)\n",
+            n_prompt, cached, n_prompt - cached, pp_ms, sys_tok_len);
 
     int avail_gen = ctx->max_ctx - ctx->pos - 1;
     if (avail_gen < 1) avail_gen = 1;
@@ -627,6 +775,11 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
         /* Parse and emit OpenAI delta.tool_calls if any were captured */
         lfm3_tool_call_t calls[4];
         int n_calls = in_tool ? lfm3_parse_tool_calls(tc_buf.data, calls, 4) : 0;
+        if (n_calls > 0 && full_out.data) {
+            char first_cid[64];
+            snprintf(first_cid, sizeof(first_cid), "call_%llu_0", (unsigned long long)seq);
+            srv_replay_store(st, first_cid, lfm3_chat_think_prefix(m, enable_thinking), full_out.data);
+        }
         if (alive && n_calls > 0) {
             for (int c = 0; c < n_calls && alive; c++) {
                 char *ne = lfm3_json_escape(calls[c].name);
@@ -684,6 +837,11 @@ static void handle_chat_completions(int cfd, srv_state_t *st, const char *body) 
         char *text = lfm3_detokenize(tok, gen, n_gen, false);
         lfm3_tool_call_t calls[4];
         int n_calls = lfm3_parse_tool_calls(text, calls, 4);
+        if (n_calls > 0 && text) {
+            char first_cid[64];
+            snprintf(first_cid, sizeof(first_cid), "call_%llu_0", (unsigned long long)seq);
+            srv_replay_store(st, first_cid, lfm3_chat_think_prefix(m, enable_thinking), text);
+        }
 
         /* Strip <tool_call>...</tool_call> from visible content when tool calls exist */
         char *visible = text;
@@ -1066,6 +1224,10 @@ int lfm3_server_run(lfm3_ctx_t *ctx, const lfm3_model_t *m, const lfm3_tokenizer
         lfm3_lora_free(st.owned_lora);
         free(st.owned_lora);
         st.owned_lora = NULL;
+    }
+    for (int i = 0; i < SRV_REPLAY_SLOTS; i++) {
+        free(st.replay[i].raw_assistant);
+        st.replay[i].raw_assistant = NULL;
     }
     pthread_mutex_destroy(&st.infer_mu);
     return 0;

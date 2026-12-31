@@ -267,21 +267,104 @@ float lfm3_lora_dot_b_row(const lfm3_lora_pair_t *p, int row, const float *h, fl
     return eff_scale * dot_lora_row(p->b_type, bb + (size_t)row * p->b_row_bytes, h, p->rank);
 }
 
+typedef struct {
+    const lfm3_lora_pair_t *p;
+    const float            *act;
+    float                  *h_mat; /* [B * rank] */
+    float                  *out;   /* [B * out_dim] */
+    int                     B;
+    float                   eff;
+} lora_pool_job_t;
+
+static void lora_proj_a_worker(int tid, int n_threads, void *arg) {
+    const lora_pool_job_t *j = (const lora_pool_job_t *)arg;
+    const lfm3_lora_pair_t *p = j->p;
+    int total = j->B * p->rank;
+    int chunk = (total + n_threads - 1) / n_threads;
+    int s0 = tid * chunk;
+    int s1 = s0 + chunk;
+    if (s0 >= total) return;
+    if (s1 > total) s1 = total;
+
+    const uint8_t *ab = (const uint8_t *)p->a_data;
+    for (int idx = s0; idx < s1; idx++) {
+        int b = idx / p->rank;
+        int r = idx % p->rank;
+        const float *xb = j->act + (size_t)b * (size_t)p->in_dim;
+        j->h_mat[idx] = dot_lora_row(p->a_type, ab + (size_t)r * p->a_row_bytes, xb, p->in_dim);
+    }
+}
+
+static void lora_proj_b_worker(int tid, int n_threads, void *arg) {
+    const lora_pool_job_t *j = (const lora_pool_job_t *)arg;
+    const lfm3_lora_pair_t *p = j->p;
+    int out_dim = p->out_dim;
+    int chunk = (out_dim + n_threads - 1) / n_threads;
+    int o0 = tid * chunk;
+    int o1 = o0 + chunk;
+    if (o0 >= out_dim) return;
+    if (o1 > out_dim) o1 = out_dim;
+
+    const uint8_t *bb = (const uint8_t *)p->b_data;
+    const int rank = p->rank;
+    const int B    = j->B;
+    const float eff = j->eff;
+
+    for (int o = o0; o < o1; o++) {
+        const void *brow = bb + (size_t)o * p->b_row_bytes;
+        for (int b = 0; b < B; b++) {
+            const float *hb = j->h_mat + (size_t)b * (size_t)rank;
+            j->out[(size_t)b * (size_t)out_dim + (size_t)o] += eff * dot_lora_row(p->b_type, brow, hb, rank);
+        }
+    }
+}
+
 void lfm3_lora_apply(const lfm3_lora_pair_t *p, const float *act, float *out, int B, float user_scale) {
-    if (!p || !p->a_data || !p->b_data) return;
+    lfm3_lora_apply_pool(NULL, p, act, out, B, user_scale);
+}
+
+void lfm3_lora_apply_pool(lfm3_pool_t *pool, const lfm3_lora_pair_t *p,
+                          const float *act, float *out, int B, float user_scale) {
+    if (!p || !p->a_data || !p->b_data || B <= 0) return;
     float eff = user_scale * p->alpha_scale;
     if (eff == 0.0f) return;
 
-    float h[LFM3_LORA_MAX_RANK];
-    const uint8_t *bb = (const uint8_t *)p->b_data;
-    for (int b = 0; b < B; b++) {
-        const float *xb = act + (size_t)b * (size_t)p->in_dim;
-        float       *yb = out + (size_t)b * (size_t)p->out_dim;
-        lfm3_lora_project_a(p, xb, h);
-        for (int o = 0; o < p->out_dim; o++) {
-            yb[o] += eff * dot_lora_row(p->b_type, bb + (size_t)o * p->b_row_bytes, h, p->rank);
+    int nt = pool ? lfm3_pool_num_threads(pool) : 1;
+    if (nt <= 1 || ((size_t)B * (size_t)p->out_dim < 512 && (size_t)B * (size_t)p->in_dim * (size_t)p->rank < 16384)) {
+        float h[LFM3_LORA_MAX_RANK];
+        const uint8_t *bb = (const uint8_t *)p->b_data;
+        for (int b = 0; b < B; b++) {
+            const float *xb = act + (size_t)b * (size_t)p->in_dim;
+            float       *yb = out + (size_t)b * (size_t)p->out_dim;
+            lfm3_lora_project_a(p, xb, h);
+            for (int o = 0; o < p->out_dim; o++) {
+                yb[o] += eff * dot_lora_row(p->b_type, bb + (size_t)o * p->b_row_bytes, h, p->rank);
+            }
+        }
+        return;
+    }
+
+    /* Stack scratch for B <= LFM3_MAX_BATCH (8 * 512 * 4 = 16 KB max), heap fallback otherwise */
+    float h_stack[LFM3_MAX_BATCH * LFM3_LORA_MAX_RANK];
+    float *h_mat = h_stack;
+    bool heap_h = false;
+    if (B > LFM3_MAX_BATCH) {
+        h_mat = (float *)malloc((size_t)B * (size_t)p->rank * sizeof(float));
+        if (!h_mat) return;
+        heap_h = true;
+    }
+
+    lora_pool_job_t job = { p, act, h_mat, out, B, eff };
+    if ((size_t)B * (size_t)p->rank >= 4 && (size_t)p->in_dim >= 256) {
+        lfm3_pool_run(pool, lora_proj_a_worker, &job);
+    } else {
+        for (int b = 0; b < B; b++) {
+            lfm3_lora_project_a(p, act + (size_t)b * (size_t)p->in_dim, h_mat + (size_t)b * (size_t)p->rank);
         }
     }
+    lfm3_pool_run(pool, lora_proj_b_worker, &job);
+
+    if (heap_h) free(h_mat);
 }
 
 void lfm3_lora_apply_embd(const lfm3_lora_pair_t *p, int32_t token_id, float *out, float user_scale) {

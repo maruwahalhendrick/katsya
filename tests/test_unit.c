@@ -730,6 +730,214 @@ static void test_lora_mathematical_parity_and_hotswap(void) {
            max_diff_merged, max_diff_tok, max_diff_base);
 }
 
+/* Build a complete 3-layer LFM3 Tri-Hybrid GGUF (L0=ShortConv, L1=SWA, L2=FullAttn) */
+static void build_synthetic_lfm3_gguf(const char *path) {
+    const uint32_t N_LAYER = 3;
+    const uint32_t N_EMBD  = 64;
+    const uint32_t N_FF    = 128;
+    const uint32_t N_HEAD  = 2;
+    const uint32_t N_KV    = 1;
+    const uint32_t HD      = 32;
+    const uint32_t VOCAB   = 32;
+    const uint32_t L_CACHE = 7;
+
+    typedef struct { const char *name; uint32_t nd; uint64_t d0, d1; size_t off; size_t nbytes; } tspec_t;
+    tspec_t specs[64];
+    int nt = 0;
+    size_t cur_off = 0;
+    #define ADD_T(nm, ndim, x0, x1) do { \
+        size_t nb = (size_t)(x0) * (size_t)((ndim) > 1 ? (x1) : 1) * 4; \
+        specs[nt++] = (tspec_t){ (nm), (ndim), (x0), (x1), cur_off, nb }; \
+        cur_off = (cur_off + nb + 31) & ~(size_t)31; \
+    } while (0)
+
+    ADD_T("token_embd.weight",  2, N_EMBD, VOCAB);
+    ADD_T("output_norm.weight", 1, N_EMBD, 1);
+
+    char tnames[3][14][64];
+    for (uint32_t il = 0; il < N_LAYER; il++) {
+        snprintf(tnames[il][0], 64, "blk.%u.attn_norm.weight", il);           ADD_T(tnames[il][0], 1, N_EMBD, 1);
+        snprintf(tnames[il][1], 64, "blk.%u.post_attention_norm.weight", il); ADD_T(tnames[il][1], 1, N_EMBD, 1);
+        snprintf(tnames[il][2], 64, "blk.%u.ffn_norm.weight", il);            ADD_T(tnames[il][2], 1, N_EMBD, 1);
+        snprintf(tnames[il][3], 64, "blk.%u.post_ffw_norm.weight", il);       ADD_T(tnames[il][3], 1, N_EMBD, 1);
+        snprintf(tnames[il][4], 64, "blk.%u.ffn_gate.weight", il);            ADD_T(tnames[il][4], 2, N_EMBD, N_FF);
+        snprintf(tnames[il][5], 64, "blk.%u.ffn_up.weight", il);              ADD_T(tnames[il][5], 2, N_EMBD, N_FF);
+        snprintf(tnames[il][6], 64, "blk.%u.ffn_down.weight", il);            ADD_T(tnames[il][6], 2, N_FF, N_EMBD);
+        if (il == 0) {
+            /* ShortConv layer */
+            snprintf(tnames[il][7], 64, "blk.%u.shortconv.conv.weight", il);     ADD_T(tnames[il][7], 2, L_CACHE, N_EMBD);
+            snprintf(tnames[il][8], 64, "blk.%u.shortconv.in_proj.weight", il);  ADD_T(tnames[il][8], 2, N_EMBD, 3 * N_EMBD);
+            snprintf(tnames[il][9], 64, "blk.%u.shortconv.out_proj.weight", il); ADD_T(tnames[il][9], 2, N_EMBD, N_EMBD);
+        } else {
+            /* SWA (il==1) and FullAttn (il==2) */
+            snprintf(tnames[il][7],  64, "blk.%u.attn_q_norm.weight", il); ADD_T(tnames[il][7],  1, HD, 1);
+            snprintf(tnames[il][8],  64, "blk.%u.attn_k_norm.weight", il); ADD_T(tnames[il][8],  1, HD, 1);
+            snprintf(tnames[il][9],  64, "blk.%u.attn_q.weight", il);      ADD_T(tnames[il][9],  2, N_EMBD, N_HEAD * HD);
+            snprintf(tnames[il][10], 64, "blk.%u.attn_k.weight", il);      ADD_T(tnames[il][10], 2, N_EMBD, N_KV * HD);
+            snprintf(tnames[il][11], 64, "blk.%u.attn_v.weight", il);      ADD_T(tnames[il][11], 2, N_EMBD, N_KV * HD);
+            snprintf(tnames[il][12], 64, "blk.%u.attn_output.weight", il); ADD_T(tnames[il][12], 2, N_HEAD * HD, N_EMBD);
+            snprintf(tnames[il][13], 64, "blk.%u.attn_gate.weight", il);   ADD_T(tnames[il][13], 2, N_EMBD, N_HEAD);
+        }
+    }
+    #undef ADD_T
+
+    buf_t b = {0};
+    buf_put(&b, "GGUF", 4);
+    buf_u32(&b, 3);
+    buf_u64(&b, (uint64_t)nt);
+    buf_u64(&b, 13); /* n_kv */
+
+    buf_kv_str(&b, "general.architecture", "lfm3");
+    buf_kv_u32(&b, "lfm3.block_count", N_LAYER);
+    buf_kv_u32(&b, "lfm3.embedding_length", N_EMBD);
+    buf_kv_u32(&b, "lfm3.feed_forward_length", N_FF);
+    buf_kv_u32(&b, "lfm3.attention.head_count", N_HEAD);
+    buf_kv_u32(&b, "lfm3.attention.key_length", HD);
+    buf_kv_u32(&b, "lfm3.attention.sliding_window", 8);
+    buf_kv_u32(&b, "lfm3.shortconv.l_cache", L_CACHE);
+    buf_kv_u32(&b, "lfm3.context_length", 128);
+    buf_kv_f32(&b, "lfm3.attention.layer_norm_rms_epsilon", 1e-5f);
+    buf_kv_f32(&b, "lfm3.rope.freq_base", 1000000.0f);
+
+    /* head_count_kv array: [0 (ShortConv), 1 (SWA), 1 (Full)] */
+    buf_str(&b, "lfm3.attention.head_count_kv");
+    buf_u32(&b, GGUF_TYPE_ARRAY); buf_u32(&b, GGUF_TYPE_UINT32); buf_u64(&b, 3);
+    buf_u32(&b, 0); buf_u32(&b, N_KV); buf_u32(&b, N_KV);
+
+    /* sliding_window_pattern: [false, true, false] */
+    buf_str(&b, "lfm3.attention.sliding_window_pattern");
+    buf_u32(&b, GGUF_TYPE_ARRAY); buf_u32(&b, GGUF_TYPE_BOOL); buf_u64(&b, 3);
+    uint8_t swa_pat[3] = { 0, 1, 0 };
+    buf_put(&b, swa_pat, 3);
+
+    for (int i = 0; i < nt; i++) {
+        buf_str(&b, specs[i].name);
+        buf_u32(&b, specs[i].nd);
+        buf_u64(&b, specs[i].d0);
+        if (specs[i].nd > 1) buf_u64(&b, specs[i].d1);
+        buf_u32(&b, GGML_TYPE_F32);
+        buf_u64(&b, specs[i].off);
+    }
+
+    buf_pad(&b, 32);
+    uint8_t *payload = (uint8_t *)calloc(1, cur_off);
+    assert(payload != NULL);
+    for (int i = 0; i < nt; i++) {
+        float *fp = (float *)(payload + specs[i].off);
+        size_t n_el = specs[i].nbytes / 4;
+        bool is_norm = (strstr(specs[i].name, "norm") != NULL);
+        for (size_t k = 0; k < n_el; k++) {
+            fp[k] = is_norm ? 1.0f : (sinf((float)(i * 29 + k) * 0.17f) * 0.09f);
+        }
+    }
+    buf_put(&b, payload, cur_off);
+    free(payload);
+    write_file_bytes(path, b.buf, b.len);
+    free(b.buf);
+}
+
+static void test_prefix_lcp_and_lfm3_checkpoints(void) {
+    /* 1. Dense GQA (Qwen3) arbitrary O(1) LCP rollback exact parity */
+    const char *q_path = "/tmp/katsya_lcp_qwen3.gguf";
+    build_synthetic_qwen3_gguf(q_path);
+    gguf_file_t gq;
+    assert(gguf_open(&gq, q_path) == 0);
+    lfm3_model_t mq;
+    assert(lfm3_model_load(&mq, &gq) == 0);
+
+    lfm3_ctx_t cq, cq_ref;
+    assert(lfm3_ctx_init(&cq,     &mq, 64, 2, false) == 0);
+    assert(lfm3_ctx_init(&cq_ref, &mq, 64, 2, false) == 0);
+
+    int32_t seqA[7] = { 1, 6, 7, 8, 9, 10, 11 };
+    int32_t seqB[6] = { 1, 6, 7, 8, 12, 13 };
+    assert(lfm3_forward_batch(&cq, &mq, seqA, 7, true) != NULL);
+
+    int cached_q = lfm3_ctx_prepare_prefix(&cq, &mq, seqB, 6);
+    assert(cached_q == 4); /* Rolled back in O(1) to LCP=4! */
+    float *lq     = lfm3_forward_batch(&cq,     &mq, seqB + cached_q, 6 - cached_q, true);
+    float *lq_ref = lfm3_forward_batch(&cq_ref, &mq, seqB,            6,            true);
+    float max_err_q = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float e = fabsf(lq[i] - lq_ref[i]);
+        if (e > max_err_q) max_err_q = e;
+    }
+    assert(max_err_q < 1e-6f);
+    lfm3_ctx_free(&cq); lfm3_ctx_free(&cq_ref);
+    gguf_close(&gq); unlink(q_path);
+
+    /* 2. Hybrid LFM3 (ShortConv + SWA + FullAttn) multi-checkpoint restore exact parity! */
+    const char *l_path = "/tmp/katsya_ckpt_lfm3.gguf";
+    build_synthetic_lfm3_gguf(l_path);
+    gguf_file_t gl;
+    assert(gguf_open(&gl, l_path) == 0);
+    lfm3_model_t ml;
+    assert(lfm3_model_load(&ml, &gl) == 0 && ml.h.arch == LFM3_ARCH_LFM3);
+
+    lfm3_ctx_t cl, cl_ref;
+    assert(lfm3_ctx_init(&cl,     &ml, 64, 2, false) == 0);
+    assert(lfm3_ctx_init(&cl_ref, &ml, 64, 2, false) == 0);
+
+    int32_t sys_pfx[5] = { 1, 6, 7, 8, 9 };
+    int32_t q1_tail[6] = { 10, 11, 12, 13, 14, 15 };
+    int32_t q2_full[8] = { 1, 6, 7, 8, 9, 20, 21, 22 };
+
+    /* Prefill system+tools, save Slot 0 checkpoint, then run question 1 & save Slot 1 */
+    lfm3_forward_batch(&cl, &ml, sys_pfx, 5, false);
+    assert(lfm3_ctx_save_checkpoint(&cl, &ml, 0) == 0);
+    assert(lfm3_forward_batch(&cl, &ml, q1_tail, 6, true) != NULL);
+    assert(lfm3_ctx_save_checkpoint(&cl, &ml, 1) == 0);
+    assert(cl.ckpts[0].valid && cl.ckpts[1].valid);
+
+    /* Question 2 diverges after sys_pfx -> must restore Slot 0 (cached=5) & invalidate Slot 1! */
+    int cached_l = lfm3_ctx_prepare_prefix(&cl, &ml, q2_full, 8);
+    assert(cached_l == 5);
+    assert(cl.ckpts[0].valid && !cl.ckpts[1].valid);
+    float *ll     = lfm3_forward_batch(&cl,     &ml, q2_full + cached_l, 8 - cached_l, true);
+    float *ll_ref = lfm3_forward_batch(&cl_ref, &ml, q2_full,            8,            true);
+    float max_err_l = 0.0f;
+    for (int i = 0; i < 32; i++) {
+        float e = fabsf(ll[i] - ll_ref[i]);
+        if (e > max_err_l) max_err_l = e;
+    }
+    assert(max_err_l < 1e-6f);
+    lfm3_ctx_free(&cl); lfm3_ctx_free(&cl_ref);
+    gguf_close(&gl); unlink(l_path);
+
+    /* 3. Parallel lfm3_lora_apply_pool vs single-thread exact parity (4 threads, B=8, out=512) */
+    const int IN = 512, OUT = 512, R = 8, B = 8;
+    float *A = (float *)malloc((size_t)R * IN * sizeof(float));
+    float *Bm = (float *)malloc((size_t)OUT * R * sizeof(float));
+    float *act = (float *)malloc((size_t)B * IN * sizeof(float));
+    float *o1  = (float *)calloc((size_t)B * OUT, sizeof(float));
+    float *o4  = (float *)calloc((size_t)B * OUT, sizeof(float));
+    assert(A && Bm && act && o1 && o4);
+    for (int i = 0; i < R * IN; i++)   A[i]   = sinf((float)i * 0.07f) * 0.1f;
+    for (int i = 0; i < OUT * R; i++)  Bm[i]  = cosf((float)i * 0.09f) * 0.1f;
+    for (int i = 0; i < B * IN; i++)   act[i] = sinf((float)i * 0.11f) * 0.5f;
+
+    lfm3_lora_pair_t lp = {
+        .a_data = A, .b_data = Bm, .a_type = GGML_TYPE_F32, .b_type = GGML_TYPE_F32,
+        .in_dim = IN, .out_dim = OUT, .rank = R,
+        .a_row_bytes = (size_t)IN * 4, .b_row_bytes = (size_t)R * 4, .alpha_scale = 2.0f
+    };
+    lfm3_pool_t *pool = lfm3_pool_create(4);
+    assert(pool != NULL);
+    lfm3_lora_apply(&lp, act, o1, B, 0.5f);
+    lfm3_lora_apply_pool(pool, &lp, act, o4, B, 0.5f);
+    float max_err_p = 0.0f;
+    for (int i = 0; i < B * OUT; i++) {
+        float e = fabsf(o1[i] - o4[i]);
+        if (e > max_err_p) max_err_p = e;
+    }
+    assert(max_err_p < 1e-6f);
+    lfm3_pool_destroy(pool);
+    free(o4); free(o1); free(act); free(Bm); free(A);
+
+    printf("[PASS] test_prefix_lcp_and_lfm3_checkpoints (qwen3_err=%.2e, lfm3_ckpt_err=%.2e, lora_pool_err=%.2e)\n",
+           max_err_q, max_err_l, max_err_p);
+}
+
 static void test_tool_parser_and_sandbox(void) {
     lfm3_tool_call_t calls[4];
 
@@ -810,6 +1018,7 @@ int main(void) {
     test_pool_concurrency_stress();
     test_synthetic_gguf_end_to_end();
     test_lora_mathematical_parity_and_hotswap();
+    test_prefix_lcp_and_lfm3_checkpoints();
     test_tool_parser_and_sandbox();
     printf("\nALL HERMETIC UNIT TESTS PASSED!\n");
     return 0;

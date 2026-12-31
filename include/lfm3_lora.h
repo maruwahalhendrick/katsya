@@ -61,8 +61,11 @@ void lfm3_lora_project_a(const lfm3_lora_pair_t *p, const float *x, float *h_out
 /* Compute single output row contribution: scale * dot(B_row[row], h). */
 float lfm3_lora_dot_b_row(const lfm3_lora_pair_t *p, int row, const float *h, float eff_scale);
 
-/* Apply out[b, :] += (user_scale * alpha_scale) * B * (A * act[b, :]) for b = 0..B-1. */
+/* Apply out[b, :] += (user_scale * alpha_scale) * B * (A * act[b, :]) for b = 0..B-1.
+ * lfm3_lora_apply_pool parallelizes both A*x and B*H across worker threads when beneficial. */
 void lfm3_lora_apply(const lfm3_lora_pair_t *p, const float *act, float *out, int B, float user_scale);
+void lfm3_lora_apply_pool(lfm3_pool_t *pool, const lfm3_lora_pair_t *p,
+                          const float *act, float *out, int B, float user_scale);
 
 /* Apply token-embedding LoRA delta for a single token id: out[0..embd-1] += eff_scale * B * A[tok]. */
 void lfm3_lora_apply_embd(const lfm3_lora_pair_t *p, int32_t token_id, float *out, float user_scale);
